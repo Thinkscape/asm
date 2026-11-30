@@ -23,6 +23,8 @@ pub const CAPABILITY_GENERATED_CREDENTIALS_V1: &str = "generated_credentials_v1"
 pub const CAPABILITY_GITHUB_EXPLICIT_SCOPE_V1: &str = "github_explicit_scope_v1";
 /// Exact project and predefined permission claims for managed Google access.
 pub const CAPABILITY_GCLOUD_ACCESS_V1: &str = "gcloud_access_v1";
+/// Bucket-scoped storage claims, storage=write and monitoring=read for managed Google access.
+pub const CAPABILITY_GCLOUD_ACCESS_V2: &str = "gcloud_access_v2";
 /// Field authorization, catalog aliases and per-field substitution metadata.
 pub const CAPABILITY_SECRET_FIELDS_V1: &str = "secret_fields_v1";
 /// A fresh approval can explicitly select a different grant from the request.

@@ -21,6 +21,10 @@ struct GcloudSetupTarget: Equatable, Sendable {
               case let .get(detail) = pending.detail,
               detail.requestedGeneration == .gcloudAccess(requestedAccess),
               detail.operatorSelectedGcloudProject || access.projectID == requestedAccess.projectID,
+              // A bucket belongs to the requested project; an edited selection may only keep or drop it.
+              access.projectID == requestedAccess.projectID || access.bucket == nil,
+              access.bucket == requestedAccess.bucket
+                || (access.bucket == nil && !access.permissions.contains(where: \.bucketScoped)),
               !access.permissions.isEmpty,
               detail.operatorSelectedGrant || access.permissions == requestedAccess.permissions,
               selection.grant == .gcloudAccess(.requested(access: access)),
@@ -106,14 +110,18 @@ final class GcloudApprovalSetup {
                 return
             }
             // An existing profile for an edited permission set still needs an exact reviewed plan.
+            let access = target.access
+            let bucketRoles = access.bucket == nil ? [] : access.permissions.filter(\.bucketScoped).map(\.role)
+            let projectRoles = access.permissions.filter { access.bucket == nil || !$0.bucketScoped }.map(\.role)
             guard let id = plan.planID, !id.isEmpty, let expiresAt, expiresAt > .now,
-                  expiresAt <= target.requestExpiry, plan.projectID == target.access.projectID,
+                  expiresAt <= target.requestExpiry, plan.projectID == access.projectID,
                   !plan.serviceAccountName.isEmpty, !plan.serviceAccountEmail.isEmpty,
                   (!plan.ready || !(plan.serviceAccountUniqueID ?? "").isEmpty),
                   plan.adminPrincipal.hasPrefix("user:"), plan.adminPrincipal.count > "user:".count,
                   plan.serviceAccountRole == "roles/iam.serviceAccountTokenCreator",
-                  Set(plan.projectRoles) == Set(target.access.permissions.map(\.role)),
-                  Set(plan.scopes) == Set(target.access.permissions.map(\.scope)) else {
+                  Set(plan.projectRoles) == Set(projectRoles),
+                  plan.bucket == access.bucket, Set(plan.bucketRoles) == Set(bucketRoles),
+                  Set(plan.scopes) == Set(access.permissions.map(\.scope)) else {
                 discard(plan.planID, using: model)
                 preparation?.status = .failed(String(localized: "The IAM plan was invalid or expired. Reopen this request to try again."))
                 return
@@ -204,12 +212,20 @@ struct GcloudInlineIAMPlan: View {
                                 Text("Immutable ID: \(id)")
                             }
                         }
-                        row("Project roles") {
-                            ForEach(plan.projectRoles, id: \.self) { role in Text(verbatim: role) }
-                            if plan.ready {
-                                Text("In \(plan.projectID)")
-                            } else {
-                                Text("To this account in \(plan.projectID)")
+                        if !plan.projectRoles.isEmpty {
+                            row("Project roles") {
+                                ForEach(plan.projectRoles, id: \.self) { role in Text(verbatim: role) }
+                                if plan.ready {
+                                    Text("In \(plan.projectID)")
+                                } else {
+                                    Text("To this account in \(plan.projectID)")
+                                }
+                            }
+                        }
+                        if let bucket = plan.bucket {
+                            row("Bucket roles") {
+                                ForEach(plan.bucketRoles, id: \.self) { role in Text(verbatim: role) }
+                                Text("On gs://\(bucket) only")
                             }
                         }
                         row("OAuth scopes") {
@@ -260,6 +276,9 @@ struct GcloudAccessClaimsSummary: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             LabeledContent("IAM project") { GcloudIAMIdentifier(value: access.projectID) }
+            if let bucket = access.bucket {
+                LabeledContent("Storage bucket") { GcloudIAMIdentifier(value: "gs://\(bucket)") }
+            }
             Text(heading).font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
             GcloudAccessTechnicalDetails(access: access)
         }
@@ -278,6 +297,11 @@ struct GcloudAccessTechnicalDetails: View {
                     Text(verbatim: details.claim).font(.callout.monospaced().weight(.semibold))
                     GcloudIAMIdentifier(value: details.role)
                         .accessibilityLabel(Text("IAM role: \(details.role)"))
+                    if details.bucketScoped, let bucket = access.bucket {
+                        Text("Role granted on gs://\(bucket) only, not on the project")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     GcloudIAMIdentifier(value: details.scope)
                         .accessibilityLabel(Text("OAuth scope: \(details.scope)"))
                 }
@@ -300,7 +324,10 @@ private struct GcloudIAMIdentifier: View {
 }
 
 enum GcloudManagedIAMWarning {
-    static var text: LocalizedStringKey {
-        "The profile grants project-wide IAM roles. OAuth scopes limit API calls but do not enforce a resource or project boundary. Inherited access and IAM changes outside ASM can change what the token can do."
+    static func text(for access: GcloudAccessRequestItem) -> LocalizedStringKey {
+        if let bucket = access.bucket {
+            return "The profile grants project-wide IAM roles, except Cloud Storage roles, which are granted on gs://\(bucket) only. OAuth scopes limit API calls but do not enforce a resource or project boundary. Inherited access and IAM changes outside ASM can change what the token can do."
+        }
+        return "The profile grants project-wide IAM roles. OAuth scopes limit API calls but do not enforce a resource or project boundary. Inherited access and IAM changes outside ASM can change what the token can do."
     }
 }

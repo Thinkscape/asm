@@ -75,21 +75,39 @@ pub struct GcloudScopeRequest {
     pub scopes: Option<Vec<String>>,
 }
 
-/// The only project-level Google access profiles a paired host may request.
+/// The only Google access profiles a paired host may request. Each claim is one
+/// predefined role, bound on the project or, for storage claims with a bucket,
+/// on that bucket only. Enum order is the canonical claim order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum GcloudPermission {
     #[serde(rename = "storage=read")]
     StorageRead,
     #[serde(rename = "storage=create")]
     StorageCreate,
+    #[serde(rename = "storage=write")]
+    StorageWrite,
     #[serde(rename = "compute=read")]
     ComputeRead,
     #[serde(rename = "run=read")]
     RunRead,
     #[serde(rename = "logs=read")]
     LogsRead,
+    #[serde(rename = "monitoring=read")]
+    MonitoringRead,
     #[serde(rename = "bigquery=metadata-read")]
     BigqueryMetadataRead,
+}
+
+/// Where a claim's role is bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GcloudClaimBinding {
+    /// Always on the project.
+    Project,
+    /// On the request's bucket when it names one, otherwise on the project.
+    ProjectOrBucket,
+    /// Only on the request's bucket, which is then required.
+    Bucket,
 }
 
 impl GcloudPermission {
@@ -97,18 +115,20 @@ impl GcloudPermission {
     pub fn from_claim(claim: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|permission| permission.claim() == claim)
     }
-    pub const ALL: [Self; 6] = [
-        Self::StorageRead, Self::StorageCreate, Self::ComputeRead, Self::RunRead,
-        Self::LogsRead, Self::BigqueryMetadataRead,
+    pub const ALL: [Self; 8] = [
+        Self::StorageRead, Self::StorageCreate, Self::StorageWrite, Self::ComputeRead, Self::RunRead,
+        Self::LogsRead, Self::MonitoringRead, Self::BigqueryMetadataRead,
     ];
 
     pub fn claim(self) -> &'static str {
         match self {
             Self::StorageRead => "storage=read",
             Self::StorageCreate => "storage=create",
+            Self::StorageWrite => "storage=write",
             Self::ComputeRead => "compute=read",
             Self::RunRead => "run=read",
             Self::LogsRead => "logs=read",
+            Self::MonitoringRead => "monitoring=read",
             Self::BigqueryMetadataRead => "bigquery=metadata-read",
         }
     }
@@ -117,9 +137,11 @@ impl GcloudPermission {
         match self {
             Self::StorageRead => "roles/storage.objectViewer",
             Self::StorageCreate => "roles/storage.objectCreator",
+            Self::StorageWrite => "roles/storage.objectUser",
             Self::ComputeRead => "roles/compute.viewer",
             Self::RunRead => "roles/run.viewer",
             Self::LogsRead => "roles/logging.viewer",
+            Self::MonitoringRead => "roles/monitoring.viewer",
             Self::BigqueryMetadataRead => "roles/bigquery.metadataViewer",
         }
     }
@@ -129,13 +151,107 @@ impl GcloudPermission {
     pub fn scope(self) -> &'static str {
         match self {
             Self::StorageRead => "https://www.googleapis.com/auth/devstorage.read_only",
-            Self::StorageCreate => "https://www.googleapis.com/auth/devstorage.read_write",
+            Self::StorageCreate | Self::StorageWrite => "https://www.googleapis.com/auth/devstorage.read_write",
             Self::ComputeRead => "https://www.googleapis.com/auth/compute.readonly",
             Self::RunRead => "https://www.googleapis.com/auth/run.readonly",
             Self::LogsRead => "https://www.googleapis.com/auth/logging.read",
+            Self::MonitoringRead => "https://www.googleapis.com/auth/monitoring.read",
             Self::BigqueryMetadataRead => "https://www.googleapis.com/auth/bigquery.readonly",
         }
     }
+
+    pub fn binding(self) -> GcloudClaimBinding {
+        match self {
+            Self::StorageRead | Self::StorageCreate => GcloudClaimBinding::ProjectOrBucket,
+            Self::StorageWrite => GcloudClaimBinding::Bucket,
+            _ => GcloudClaimBinding::Project,
+        }
+    }
+
+    /// Storage claims follow the request's bucket.
+    pub fn bucket_scoped(self) -> bool {
+        self.binding() != GcloudClaimBinding::Project
+    }
+
+    /// One line for help and discovery output; the role remains authoritative.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::StorageRead => "read and list objects",
+            Self::StorageCreate => "create objects; cannot overwrite or delete them",
+            Self::StorageWrite => "create, overwrite and delete objects (e.g. Pulumi or Terraform state)",
+            Self::ComputeRead => "read Compute Engine resources",
+            Self::RunRead => "read Cloud Run services and jobs",
+            Self::LogsRead => "read log entries, including Admin Activity audit logs",
+            Self::MonitoringRead => "read Cloud Monitoring dashboards, alert policies and metrics",
+            Self::BigqueryMetadataRead => "read BigQuery dataset and table metadata",
+        }
+    }
+
+    /// Whether this claim's role grants all of `other`'s when both are bound on
+    /// the same resource (objectUser includes objectViewer and objectCreator).
+    pub fn covers(self, other: Self) -> bool {
+        self == other || (self == Self::StorageWrite && matches!(other, Self::StorageRead | Self::StorageCreate))
+    }
+
+    /// Claims added with `gcloud_access_v2`, which older managers reject.
+    pub fn needs_access_v2(self) -> bool {
+        matches!(self, Self::StorageWrite | Self::MonitoringRead)
+    }
+
+    /// The service a claim or role names: `storage` in `storage=read` and in
+    /// `roles/storage.objectViewer`.
+    fn services(self) -> [&'static str; 2] {
+        let claim = self.claim().split('=').next().unwrap_or_default();
+        let role = self.role().trim_start_matches("roles/").split('.').next().unwrap_or_default();
+        [claim, role]
+    }
+
+    /// Explain an unknown claim and name the closest claims, or say plainly
+    /// that the access is not available through ASM.
+    pub fn unknown_claim_message(claim: &str) -> String {
+        let shown = format!("{claim:?}");
+        let describe = |permissions: Vec<Self>| permissions.iter()
+            .map(|p| format!("{} ({})", p.claim(), p.role()))
+            .collect::<Vec<_>>().join(", ");
+        let named: Vec<_> = Self::ALL.into_iter().filter(|p| p.role() == claim || p.scope() == claim).collect();
+        if !named.is_empty() {
+            return format!("{shown} is a role or OAuth scope, not a Google Cloud permission claim; use {}", describe(named));
+        }
+        let normalized = claim.trim().to_ascii_lowercase();
+        if let Some(permission) = Self::from_claim(&normalized) {
+            return format!("unknown Google Cloud permission claim {shown}; claims are lowercase without spaces: use {}", permission.claim());
+        }
+        let service = normalized.trim_start_matches("roles/").split(['=', '.', ':']).next().unwrap_or_default();
+        let related: Vec<_> = Self::ALL.into_iter().filter(|p| p.services().contains(&service)).collect();
+        if !related.is_empty() {
+            return format!(
+                "Google Cloud permission claim {shown} is not available through ASM; the closest claims are {}. Other {service} access cannot be requested through ASM",
+                describe(related),
+            );
+        }
+        if let Some(permission) = Self::ALL.into_iter().find(|p| edit_distance(p.claim(), &normalized) <= 2) {
+            return format!("unknown Google Cloud permission claim {shown}; did you mean {}?", permission.claim());
+        }
+        let all: Vec<_> = Self::ALL.iter().map(|p| p.claim()).collect();
+        format!(
+            "Google Cloud permission claim {shown} is not available through ASM; claims are {}. Run asm exec --help for their roles",
+            all.join(", "),
+        )
+    }
+}
+
+/// Levenshtein distance for short ASCII claim typos.
+fn edit_distance(left: &str, right: &str) -> usize {
+    let right = right.as_bytes();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    for (i, &l) in left.as_bytes().iter().enumerate() {
+        let mut current = vec![i + 1];
+        for (j, &r) in right.iter().enumerate() {
+            current.push((previous[j] + usize::from(l != r)).min(previous[j + 1] + 1).min(current[j] + 1));
+        }
+        previous = current;
+    }
+    previous[right.len()]
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -144,6 +260,10 @@ pub struct GcloudAccessRequest {
     pub project_id: String,
     /// Nonempty, sorted and deduplicated in enum order.
     pub permissions: Vec<GcloudPermission>,
+    /// The one bucket that receives every storage claim's role instead of the
+    /// project. storage=write requires it; it requires a storage claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
 }
 
 impl GcloudAccessRequest {
@@ -154,6 +274,22 @@ impl GcloudAccessRequest {
         }
         if self.permissions.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(ApiError::invalid("Google Cloud permission claims must be sorted and unique"));
+        }
+        let write = self.permissions.contains(&GcloudPermission::StorageWrite);
+        match &self.bucket {
+            Some(bucket) => {
+                validate_gcloud_bucket(bucket)?;
+                if !self.permissions.iter().any(|p| p.bucket_scoped()) {
+                    return Err(ApiError::invalid("a bucket applies only to storage claims (storage=read, storage=create or storage=write)"));
+                }
+            }
+            None if write => return Err(ApiError::invalid(
+                "storage=write can overwrite and delete objects, so ASM grants it on one bucket only: add --bucket NAME",
+            )),
+            None => {}
+        }
+        if write && self.permissions.iter().any(|p| matches!(p, GcloudPermission::StorageRead | GcloudPermission::StorageCreate)) {
+            return Err(ApiError::invalid("storage=write already includes storage=read and storage=create; drop them"));
         }
         Ok(())
     }
@@ -169,6 +305,43 @@ impl GcloudAccessRequest {
         scopes.sort_unstable();
         scopes.dedup();
         scopes
+    }
+
+    /// Roles bound on the project, in claim order.
+    pub fn project_roles(&self) -> Vec<&'static str> {
+        self.permissions.iter()
+            .filter(|p| self.bucket.is_none() || !p.bucket_scoped())
+            .map(|p| p.role())
+            .collect()
+    }
+
+    /// Roles bound on the bucket, in claim order; empty without a bucket.
+    pub fn bucket_roles(&self) -> Vec<&'static str> {
+        if self.bucket.is_none() {
+            return Vec::new();
+        }
+        self.permissions.iter().filter(|p| p.bucket_scoped()).map(|p| p.role()).collect()
+    }
+
+    /// Whether an older manager without `gcloud_access_v2` would reject this request.
+    pub fn needs_access_v2(&self) -> bool {
+        self.bucket.is_some() || self.permissions.iter().any(|p| p.needs_access_v2())
+    }
+
+    /// An operator's selection keeps the requested bucket, or drops it together
+    /// with every storage claim. It never adds or changes a bucket.
+    pub fn keeps_bucket_of(&self, requested: &Self) -> bool {
+        self.bucket == requested.bucket
+            || (self.bucket.is_none() && !self.permissions.iter().any(|p| p.bucket_scoped()))
+    }
+
+    /// Every requested claim is held, or covered by a broader held role, on the
+    /// same project and, for storage claims, the same bucket or project binding.
+    fn covers_claims_of(&self, request: &Self) -> bool {
+        self.project_id == request.project_id && request.permissions.iter().all(|wanted| {
+            self.permissions.iter().any(|held| held.covers(*wanted))
+                && (!wanted.bucket_scoped() || self.bucket == request.bucket)
+        })
     }
 }
 
@@ -496,6 +669,21 @@ pub fn validate_gcloud_project_id(value: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Validate a Cloud Storage bucket name, not a `gs://` URL or object path. The
+/// accepted bytes are also safe as one URL path segment.
+pub fn validate_gcloud_bucket(value: &str) -> Result<(), ApiError> {
+    let bytes = value.as_bytes();
+    if !(3..=222).contains(&bytes.len())
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        || !bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+        || value.split('.').any(|part| part.is_empty() || part.len() > 63)
+    {
+        return Err(ApiError::invalid("Enter a Cloud Storage bucket name (3 to 63 lowercase letters, digits, hyphens, underscores or dots), not a gs:// URL or object path"));
+    }
+    Ok(())
+}
+
 /// Validate an exact, case-sensitive Google OAuth scope URI. This syntax is
 /// also safe to pass as one member of gcloud's comma-delimited scope argument.
 pub fn validate_gcloud_scope(scope: &str) -> Result<(), ApiError> {
@@ -682,8 +870,7 @@ impl GenerationGrant {
             (Self::GcloudAccess(grant @ GcloudAccessGrant::Issued { access, .. }), GenerationRequest::GcloudAccess(request)) => {
                 grant.validate()?;
                 request.validate()?;
-                Ok(access.project_id == request.project_id
-                    && request.permissions.iter().all(|p| access.permissions.binary_search(p).is_ok()))
+                Ok(access.covers_claims_of(request))
             }
             _ => Ok(false),
         }
@@ -712,25 +899,27 @@ impl GenerationGrant {
     }
 
     /// The operator may edit claims under the grant-selection capability, but
-    /// cannot use that capability alone to change providers or projects.
+    /// cannot use that capability alone to change providers, projects or buckets.
     pub fn can_select_for(&self, request: &GenerationRequest) -> bool {
         match (self, request) {
             (Self::GithubApp(_), GenerationRequest::GithubApp(_))
             | (Self::Gcloud(_), GenerationRequest::Gcloud(_)) => true,
             (Self::GcloudAccess(GcloudAccessGrant::Requested { access }
                 | GcloudAccessGrant::Issued { access, .. }), GenerationRequest::GcloudAccess(request)) =>
-                access.project_id == request.project_id,
+                access.project_id == request.project_id && access.keeps_bucket_of(request),
             _ => false,
         }
     }
 
     /// A separately negotiated project switch is only for issued managed
-    /// Google grants. Changing permissions requires separate authorization.
+    /// Google grants without a bucket; a bucket belongs to the requested
+    /// project. Changing permissions requires separate authorization.
     pub fn can_switch_project_for(&self, request: &GenerationRequest, permissions_selectable: bool) -> bool {
         matches!((self, request), (
             Self::GcloudAccess(GcloudAccessGrant::Issued { access, .. }),
             GenerationRequest::GcloudAccess(request),
         ) if access.project_id != request.project_id
+            && access.bucket.is_none() && access.keeps_bucket_of(request)
             && (permissions_selectable || access.permissions == request.permissions))
     }
 
@@ -742,7 +931,7 @@ impl GenerationGrant {
                 if grant.covers_request(request)? {
                     Ok(Vec::new())
                 } else {
-                    Ok(vec!["Google Cloud approval must match the exact requested project and permissions".into()])
+                    Ok(vec!["Google Cloud approval must match the exact requested project, bucket and permissions".into()])
                 }
             }
             _ => Ok(vec!["requested scope belongs to a different credential provider".into()]),
@@ -1063,25 +1252,155 @@ mod tests {
 
     #[test]
     fn managed_google_claims_map_to_predefined_roles_and_provider_scopes() {
-        for (claim, role, scope) in [
-            ("storage=read", "roles/storage.objectViewer", STORAGE),
-            ("storage=create", "roles/storage.objectCreator", "https://www.googleapis.com/auth/devstorage.read_write"),
-            ("compute=read", "roles/compute.viewer", "https://www.googleapis.com/auth/compute.readonly"),
-            ("run=read", "roles/run.viewer", "https://www.googleapis.com/auth/run.readonly"),
-            ("logs=read", "roles/logging.viewer", "https://www.googleapis.com/auth/logging.read"),
-            ("bigquery=metadata-read", "roles/bigquery.metadataViewer", "https://www.googleapis.com/auth/bigquery.readonly"),
-        ] {
+        use GcloudClaimBinding::{Bucket, Project, ProjectOrBucket};
+        let read_write = "https://www.googleapis.com/auth/devstorage.read_write";
+        let claims = [
+            ("storage=read", "roles/storage.objectViewer", STORAGE, ProjectOrBucket),
+            ("storage=create", "roles/storage.objectCreator", read_write, ProjectOrBucket),
+            ("storage=write", "roles/storage.objectUser", read_write, Bucket),
+            ("compute=read", "roles/compute.viewer", "https://www.googleapis.com/auth/compute.readonly", Project),
+            ("run=read", "roles/run.viewer", "https://www.googleapis.com/auth/run.readonly", Project),
+            ("logs=read", "roles/logging.viewer", "https://www.googleapis.com/auth/logging.read", Project),
+            ("monitoring=read", "roles/monitoring.viewer", "https://www.googleapis.com/auth/monitoring.read", Project),
+            ("bigquery=metadata-read", "roles/bigquery.metadataViewer", "https://www.googleapis.com/auth/bigquery.readonly", Project),
+        ];
+        assert_eq!(claims.len(), GcloudPermission::ALL.len());
+        for (claim, role, scope, binding) in claims {
             let permission = GcloudPermission::from_claim(claim).unwrap();
             assert_eq!(permission.claim(), claim);
             assert_eq!(permission.role(), role);
             assert_eq!(permission.scope(), scope);
+            assert_eq!(permission.binding(), binding);
             assert_eq!(serde_json::from_value::<GcloudPermission>(json!(claim)).unwrap(), permission);
             assert_eq!(serde_json::to_value(permission).unwrap(), json!(claim));
         }
-        for invalid in [CLOUD, "roles/owner", "storage=write", "Storage=read", "compute=admin", ""] {
+        for invalid in [CLOUD, "roles/owner", "roles/storage.objectUser", "storage=admin", "Storage=read", "compute=admin", "monitoring=write", ""] {
             assert!(GcloudPermission::from_claim(invalid).is_none());
             assert!(serde_json::from_value::<GcloudPermission>(json!(invalid)).is_err());
         }
+    }
+
+    #[test]
+    fn unknown_claims_name_the_closest_claim_or_say_asm_cannot_grant_them() {
+        let message = GcloudPermission::unknown_claim_message;
+        assert_eq!(message("roles/storage.objectUser"),
+            "\"roles/storage.objectUser\" is a role or OAuth scope, not a Google Cloud permission claim; use storage=write (roles/storage.objectUser)");
+        assert!(message(CLOUD).contains("not available through ASM; claims are storage=read, storage=create, storage=write,"));
+        assert_eq!(message("Storage=Read"),
+            "unknown Google Cloud permission claim \"Storage=Read\"; claims are lowercase without spaces: use storage=read");
+        assert_eq!(message("monitoring=write"),
+            "Google Cloud permission claim \"monitoring=write\" is not available through ASM; the closest claims are monitoring=read (roles/monitoring.viewer). Other monitoring access cannot be requested through ASM");
+        for (claim, closest) in [("logging=read", "logs=read (roles/logging.viewer)"), ("storage=admin", "storage=write (roles/storage.objectUser)"), ("roles/compute.admin", "compute=read")] {
+            assert!(message(claim).contains(closest), "{claim}: {}", message(claim));
+        }
+        assert_eq!(message("comptue=read"), "unknown Google Cloud permission claim \"comptue=read\"; did you mean compute=read?");
+        assert!(message("iam=admin").ends_with("Run asm exec --help for their roles"));
+        assert!(message("a\nb").contains("\"a\\nb\""));
+    }
+
+    fn bucket_access(permissions: &[GcloudPermission], bucket: Option<&str>) -> GcloudAccessRequest {
+        GcloudAccessRequest { project_id: "demo-project".into(), permissions: permissions.into(), bucket: bucket.map(Into::into) }
+    }
+
+    #[test]
+    fn buckets_scope_storage_claims_and_storage_write_requires_one() {
+        use GcloudPermission::{LogsRead, MonitoringRead, StorageCreate, StorageRead, StorageWrite};
+        let state = Some("demo-state.example_1");
+        let write = bucket_access(&[StorageWrite, MonitoringRead], state);
+        write.validate().unwrap();
+        assert_eq!(write.project_roles(), ["roles/monitoring.viewer"]);
+        assert_eq!(write.bucket_roles(), ["roles/storage.objectUser"]);
+        assert!(write.needs_access_v2());
+        let read = bucket_access(&[StorageRead, StorageCreate, LogsRead], state);
+        assert_eq!(read.project_roles(), ["roles/logging.viewer"]);
+        assert_eq!(read.bucket_roles(), ["roles/storage.objectViewer", "roles/storage.objectCreator"]);
+        let project_wide = bucket_access(&[StorageRead, LogsRead], None);
+        assert_eq!(project_wide.project_roles(), ["roles/storage.objectViewer", "roles/logging.viewer"]);
+        assert!(project_wide.bucket_roles().is_empty());
+        assert!(!project_wide.needs_access_v2());
+
+        for (invalid, message) in [
+            (bucket_access(&[StorageWrite], None), "add --bucket NAME"),
+            (bucket_access(&[LogsRead], state), "applies only to storage claims"),
+            (bucket_access(&[StorageRead, StorageWrite], state), "already includes"),
+            (bucket_access(&[StorageCreate, StorageWrite], state), "already includes"),
+        ] {
+            assert!(invalid.validate().unwrap_err().message.contains(message), "{invalid:?}");
+        }
+        for bucket in ["gs://demo-state", "demo-state/object", "Demo-state", "ab", "-demo", "demo-", "a..b",
+            &"a".repeat(64), "demo state", "demo%2fstate"] {
+            assert!(bucket_access(&[StorageWrite], Some(bucket)).validate().is_err(), "{bucket}");
+        }
+        assert!(bucket_access(&[StorageWrite], Some(&format!("{}.{}", "a".repeat(63), "b".repeat(63)))).validate().is_ok());
+
+        let request = GenerationRequest::GcloudAccess(write.clone());
+        let wire = json!({"provider":"gcloud_access","scope":{
+            "project_id":"demo-project","permissions":["storage=write","monitoring=read"],"bucket":"demo-state.example_1"
+        }});
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<GenerationRequest>(wire).unwrap(), request);
+        assert!(serde_json::to_value(GenerationRequest::GcloudAccess(project_wide)).unwrap()["scope"].get("bucket").is_none());
+        assert!(serde_json::from_value::<GcloudAccessRequest>(json!({
+            "project_id":"demo-project","permissions":["storage=read"],"bucket":"b-1","resource":"projects/_/buckets/other"
+        })).is_err());
+    }
+
+    #[test]
+    fn bucket_leases_cover_only_the_same_bucket_and_storage_write_covers_narrower_storage() {
+        use GcloudPermission::{LogsRead, StorageCreate, StorageRead, StorageWrite};
+        let issued = |access| GenerationGrant::GcloudAccess(GcloudAccessGrant::Issued {
+            access,
+            service_account_unique_id: "12345".into(),
+            service_account_email: "asm-state@demo-project.iam.gserviceaccount.com".into(),
+        });
+        let request = |permissions: &[GcloudPermission], bucket| GenerationRequest::GcloudAccess(bucket_access(permissions, bucket));
+        let lease = issued(bucket_access(&[StorageWrite, LogsRead], Some("state")));
+        for (wanted, covered) in [
+            (request(&[StorageWrite], Some("state")), true),
+            (request(&[StorageRead], Some("state")), true),
+            (request(&[StorageCreate, LogsRead], Some("state")), true),
+            (request(&[LogsRead], None), true),
+            (request(&[StorageWrite], Some("other")), false),
+            (request(&[StorageRead], None), false),
+            (request(&[StorageRead, LogsRead], Some("other")), false),
+            (GenerationRequest::GcloudAccess(GcloudAccessRequest { project_id: "other-project".into(), ..bucket_access(&[LogsRead], None) }), false),
+        ] {
+            assert_eq!(lease.covers_lease_reuse_request(&wanted).unwrap(), covered, "{wanted:?}");
+        }
+        let project_read = issued(bucket_access(&[StorageRead], None));
+        assert!(!project_read.covers_lease_reuse_request(&request(&[StorageRead], Some("state"))).unwrap());
+        assert!(!issued(bucket_access(&[StorageRead], Some("state"))).covers_lease_reuse_request(&request(&[StorageCreate], Some("state"))).unwrap());
+        assert!(!lease.matches_request_exactly(&request(&[StorageWrite], Some("state"))).unwrap());
+        assert!(lease.matches_request_exactly(&request(&[StorageWrite, LogsRead], Some("state"))).unwrap());
+    }
+
+    #[test]
+    fn operator_selection_keeps_the_requested_bucket_or_drops_storage() {
+        use GcloudPermission::{LogsRead, StorageRead, StorageWrite};
+        let requested = GenerationRequest::GcloudAccess(bucket_access(&[StorageWrite, LogsRead], Some("state")));
+        let pending = |access| GenerationGrant::GcloudAccess(GcloudAccessGrant::Requested { access });
+        for (selected, allowed) in [
+            (bucket_access(&[StorageRead, LogsRead], Some("state")), true),
+            (bucket_access(&[LogsRead], None), true),
+            (bucket_access(&[StorageRead], None), false),
+            (bucket_access(&[StorageWrite], Some("other")), false),
+        ] {
+            assert_eq!(pending(selected.clone()).can_select_for(&requested), allowed, "{selected:?}");
+        }
+        assert!(!pending(bucket_access(&[StorageRead], Some("state"))).can_select_for(
+            &GenerationRequest::GcloudAccess(bucket_access(&[StorageRead], None))));
+
+        let issued = |access| GenerationGrant::GcloudAccess(GcloudAccessGrant::Issued {
+            access,
+            service_account_unique_id: "12345".into(),
+            service_account_email: "asm-state@other-project.iam.gserviceaccount.com".into(),
+        });
+        let elsewhere = |permissions: &[GcloudPermission], bucket: Option<&str>| GcloudAccessRequest {
+            project_id: "other-project".into(), ..bucket_access(permissions, bucket)
+        };
+        assert!(!issued(elsewhere(&[StorageWrite, LogsRead], Some("state"))).can_switch_project_for(&requested, true));
+        assert!(issued(elsewhere(&[LogsRead], None)).can_switch_project_for(&requested, true));
+        assert!(!issued(elsewhere(&[LogsRead], None)).can_switch_project_for(&requested, false));
     }
 
     #[test]
@@ -1136,6 +1455,7 @@ mod tests {
         let mut access = GcloudAccessRequest {
             project_id: "demo-project".into(),
             permissions: vec![GcloudPermission::ComputeRead, GcloudPermission::StorageRead, GcloudPermission::ComputeRead],
+            bucket: None,
         };
         assert!(access.validate().is_err());
         access.canonicalize().unwrap();
@@ -1199,6 +1519,7 @@ mod tests {
         let access = GcloudAccessRequest {
             project_id: "demo-project".into(),
             permissions: vec![GcloudPermission::StorageRead],
+            bucket: None,
         };
         let issued = |access| GenerationGrant::GcloudAccess(GcloudAccessGrant::Issued {
             access,

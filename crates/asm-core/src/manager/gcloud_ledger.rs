@@ -81,6 +81,7 @@ impl Core {
                 account_email: email, account_unique_id: account.profile.unique_id,
                 operator_email: account.profile.admin_email,
                 permissions: account.key.access.permissions.into_iter().map(Into::into).collect(),
+                bucket: account.key.access.bucket,
                 state, superseded: account.superseded, deletable: blocked.is_none(),
                 blocking_reason: blocked.map(|error| error.message),
                 leases: account.leases.into_iter().map(|lease| {

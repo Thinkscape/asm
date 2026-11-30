@@ -416,7 +416,7 @@ private struct GcloudManagedGrantSummary: View {
         VStack(alignment: .leading, spacing: 6) {
             GcloudServiceAccountSummary(email: email, uniqueID: uniqueID)
             GcloudAccessClaimsSummary(heading: "Approved permissions", access: access)
-            Text(GcloudManagedIAMWarning.text)
+            Text(GcloudManagedIAMWarning.text(for: access))
             Text("Ending this lease does not remove the service account or its IAM bindings.")
             Text(GcloudTokenWarning.clientUsage)
         }

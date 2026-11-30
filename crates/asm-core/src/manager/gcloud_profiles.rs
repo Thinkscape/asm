@@ -28,7 +28,7 @@ use crate::store::{
 };
 
 const PLAN_LIFETIME_SECS: i64 = 2 * 60;
-const CLEANUP: &str = "Verify the service account's immutable ID in Google Cloud before cleanup. Remove its project IAM bindings, its Service Account Token Creator grant, and the account if no longer needed.";
+const CLEANUP: &str = "Verify the service account's immutable ID in Google Cloud before cleanup. Remove its project and bucket IAM bindings, its Service Account Token Creator grant, and the account if no longer needed.";
 const CLEANUP_UNKNOWN: &str = "ASM has no immutable ID for this attempt. Check the Google Cloud creation audit log to establish ownership before removing anything. ASM never adopts an account by name.";
 
 pub(crate) struct GcloudProfilePlan {
@@ -40,6 +40,8 @@ pub(crate) struct GcloudProfilePlan {
     pub service_account_email: String,
     pub service_account_unique_id: Option<String>,
     pub project_roles: Vec<String>,
+    pub bucket: Option<String>,
+    pub bucket_roles: Vec<String>,
     pub scopes: Vec<String>,
     pub service_account_role: String,
     pub admin_principal: String,
@@ -310,7 +312,11 @@ fn ready_missing() -> CoreError {
 }
 
 fn project_roles(access: &GcloudAccessRequest) -> Vec<String> {
-    access.permissions.iter().map(|permission| permission.role().to_owned()).collect()
+    access.project_roles().into_iter().map(str::to_owned).collect()
+}
+
+fn bucket_roles(access: &GcloudAccessRequest) -> Vec<String> {
+    access.bucket_roles().into_iter().map(str::to_owned).collect()
 }
 
 fn account_name(project: &str, email: &str) -> String {
@@ -420,6 +426,7 @@ impl Core {
             plan_id: None, expires_at: None, ready, project_id: access.project_id.clone(),
             service_account_name: account_name(&access.project_id, &email), service_account_email: email,
             service_account_unique_id: unique_id.map(str::to_owned), project_roles: project_roles(access),
+            bucket: access.bucket.clone(), bucket_roles: bucket_roles(access),
             scopes: access.scopes(), service_account_role: TOKEN_CREATOR.into(),
             admin_principal: format!("user:{}", context.admin_email), messages,
         };
@@ -556,7 +563,7 @@ impl Core {
             let id = id.as_deref().ok_or_else(ready_missing)?;
             if phase == GcloudProfilePhase::Created {
                 self.with_live_profile_plan(plan, |_| Ok(()))?;
-                http.apply_profile_project_roles(token, access, id, &email, || {
+                http.apply_profile_roles(token, access, id, &email, || {
                     plan.check_identity(&http.identity(token)?)?;
                     self.with_live_profile_plan(plan, |_| Ok(()))
                 })?;
@@ -566,7 +573,7 @@ impl Core {
             }
             if phase == GcloudProfilePhase::ProjectBound {
                 self.with_live_profile_plan(plan, |_| Ok(()))?;
-                http.verify_profile_project_roles(token, access, id, &email)?;
+                http.verify_profile_roles(token, access, id, &email)?;
                 http.apply_profile_token_creator(token, &access.project_id, id, &email, identity, || {
                     self.with_live_profile_plan(plan, |_| Ok(()))
                 })?;
@@ -608,7 +615,7 @@ impl Core {
         match profile.phase {
             GcloudProfilePhase::Creating => Err(ready_missing()),
             GcloudProfilePhase::Created => http.verify_profile_account(token, &access.project_id, id, email),
-            GcloudProfilePhase::ProjectBound => http.verify_profile_project_roles(token, access, id, email),
+            GcloudProfilePhase::ProjectBound => http.verify_profile_roles(token, access, id, email),
             GcloudProfilePhase::TokenCreatorBound | GcloudProfilePhase::Ready =>
                 http.verify_profile_ready(token, access, id, email, identity),
         }
@@ -671,6 +678,7 @@ impl Core {
                 "requested_project": context.requested_access.project_id,
                 "project": context.key.access.project_id, "service_account_email": email, "service_account_unique_id": id,
                 "project_roles": project_roles(&context.key.access), "project_member": format!("serviceAccount:{email}"),
+                "bucket": context.key.access.bucket.as_deref(), "bucket_roles": bucket_roles(&context.key.access),
                 "service_account_role": TOKEN_CREATOR, "service_account_member": format!("user:{}", context.admin_email),
                 "status": message, "cleanup": if id.is_some() { CLEANUP } else { CLEANUP_UNKNOWN },
             })));
@@ -690,6 +698,7 @@ impl Core {
                     .detail(json!({ "generator_id": generator.id, "project": access.project_id,
                         "service_account_email": email, "service_account_unique_id": id,
                         "project_roles": project_roles(&access), "project_member": format!("serviceAccount:{email}"),
+                        "bucket": access.bucket.as_deref(), "bucket_roles": bucket_roles(&access),
                         "service_account_role": TOKEN_CREATOR, "service_account_member": format!("user:{}", config.account_email),
                         "cleanup": if id.is_some() { CLEANUP } else { CLEANUP_UNKNOWN },
                     })));

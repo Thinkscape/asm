@@ -26,7 +26,7 @@ pub struct LoginArgs {
     /// Requested username or email; the operator chooses the login.
     #[arg(long, value_name = "USERNAME_OR_EMAIL")]
     pub account: Option<String>,
-    /// Why you need to sign in (shown to the operator; required).
+    /// Why you need to sign in (shown to the operator; required, at most 250 characters).
     #[arg(long, value_name = "TEXT")]
     pub reason: Option<String>,
     /// Another origin the sign-in passes through: the vault login may be filled there and

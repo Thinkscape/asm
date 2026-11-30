@@ -28,10 +28,15 @@ final class CoreBridge: @unchecked Sendable {
 
     private static let gcloudPermissionMetadata = Dictionary(uniqueKeysWithValues: GcloudPermissionItem.allCases.map { permission in
         let details = AsmCore.gcloudPermissionDetails(permission: GcloudPermission(permission))
-        return (permission, (claim: details.claim, role: details.role, scope: details.scope))
+        return (permission, (
+            claim: details.claim, role: details.role, scope: details.scope,
+            bucketScoped: details.bucketScoped, requiresBucket: details.requiresBucket
+        ))
     })
 
-    static func gcloudPermissionDetails(_ permission: GcloudPermissionItem) -> (claim: String, role: String, scope: String) {
+    static func gcloudPermissionDetails(
+        _ permission: GcloudPermissionItem
+    ) -> (claim: String, role: String, scope: String, bucketScoped: Bool, requiresBucket: Bool) {
         // The map is built from all cases of this closed Swift enum.
         gcloudPermissionMetadata[permission]!
     }
@@ -1065,9 +1070,11 @@ private extension GcloudPermissionItem {
         self = switch permission {
         case .storageRead: .storageRead
         case .storageCreate: .storageCreate
+        case .storageWrite: .storageWrite
         case .computeRead: .computeRead
         case .runRead: .runRead
         case .logsRead: .logsRead
+        case .monitoringRead: .monitoringRead
         case .bigqueryMetadataRead: .bigqueryMetadataRead
         }
     }
@@ -1078,9 +1085,11 @@ private extension GcloudPermission {
         self = switch permission {
         case .storageRead: .storageRead
         case .storageCreate: .storageCreate
+        case .storageWrite: .storageWrite
         case .computeRead: .computeRead
         case .runRead: .runRead
         case .logsRead: .logsRead
+        case .monitoringRead: .monitoringRead
         case .bigqueryMetadataRead: .bigqueryMetadataRead
         }
     }
@@ -1088,13 +1097,19 @@ private extension GcloudPermission {
 
 private extension GcloudAccessRequestItem {
     init(_ access: GcloudAccessRequest) {
-        self.init(projectID: access.projectId, permissions: access.permissions.map(GcloudPermissionItem.init))
+        self.init(
+            projectID: access.projectId, permissions: access.permissions.map(GcloudPermissionItem.init),
+            bucket: access.bucket
+        )
     }
 }
 
 private extension GcloudAccessRequest {
     init(_ access: GcloudAccessRequestItem) {
-        self.init(projectId: access.projectID, permissions: access.permissions.map(GcloudPermission.init))
+        self.init(
+            projectId: access.projectID, permissions: access.permissions.map(GcloudPermission.init),
+            bucket: access.bucket
+        )
     }
 }
 
@@ -1218,7 +1233,7 @@ private extension GcloudProfilePlanItem {
         self.init(planID: plan.planId, ready: plan.ready, projectID: plan.projectId,
                   serviceAccountName: plan.serviceAccountName, serviceAccountEmail: plan.serviceAccountEmail,
                   serviceAccountUniqueID: plan.serviceAccountUniqueId, serviceAccountRole: plan.serviceAccountRole,
-                  projectRoles: plan.projectRoles,
+                  projectRoles: plan.projectRoles, bucket: plan.bucket, bucketRoles: plan.bucketRoles,
                   scopes: plan.scopes, adminPrincipal: plan.adminPrincipal, messages: plan.messages)
     }
 }
@@ -1245,7 +1260,8 @@ private extension GcloudOwnedAccountItem {
             generatorStatus: account.generatorStatus.map { VaultState($0, locked: .error(gcloudGeneratorLockedMessage)) },
             projectID: account.projectId, accountName: account.accountName, accountEmail: account.accountEmail,
             accountUniqueID: account.accountUniqueId, operatorEmail: account.operatorEmail,
-            permissions: account.permissions.map(GcloudPermissionItem.init), state: GcloudOwnedAccountStateItem(account.state),
+            permissions: account.permissions.map(GcloudPermissionItem.init), bucket: account.bucket,
+            state: GcloudOwnedAccountStateItem(account.state),
             superseded: account.superseded, deletable: account.deletable, blockingReason: account.blockingReason,
             leases: account.leases.map {
                 GcloudOwnedAccountLeaseItem(
