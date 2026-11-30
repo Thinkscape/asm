@@ -9,7 +9,7 @@ fn key() -> GcloudProfileKey {
     GcloudProfileKey {
         generator_id: "connection-id".into(),
         account_subject: "verified-subject".into(),
-        access: GcloudAccessRequest { project_id: "test-project".into(), permissions: vec![StorageRead] },
+        access: GcloudAccessRequest { project_id: "test-project".into(), permissions: vec![StorageRead], bucket: None },
     }
 }
 
@@ -92,14 +92,14 @@ fn managed_lease_storage_keeps_issued_authority_separate_from_the_original_reque
     lease.requested_generation = None;
     assert!(store.insert_lease(&lease).is_err());
     lease.requested_generation = Some(GenerationRequest::GcloudAccess(GcloudAccessRequest {
-        project_id: "test-project".into(), permissions: vec![StorageRead, ComputeRead],
+        project_id: "test-project".into(), permissions: vec![StorageRead, ComputeRead], bucket: None,
     }));
     store.insert_lease(&lease).unwrap();
     let persisted = store.get_lease(&lease.id).unwrap().unwrap();
     assert_eq!((persisted.generation, persisted.requested_generation), (Some(grant.clone()), lease.requested_generation.clone()));
     lease.id = "different-project".into();
     lease.requested_generation = Some(GenerationRequest::GcloudAccess(GcloudAccessRequest {
-        project_id: "other-project".into(), permissions: vec![StorageRead],
+        project_id: "other-project".into(), permissions: vec![StorageRead], bucket: None,
     }));
     store.insert_lease(&lease).unwrap();
     let persisted = store.get_lease(&lease.id).unwrap().unwrap();
@@ -195,6 +195,7 @@ fn deletion_rechecks_owner_and_lease_snapshot_then_removes_all_issued_uid_depend
     managed.requested_generation = Some(GenerationRequest::GcloudAccess(GcloudAccessRequest {
         project_id: "requested-project".into(),
         permissions: vec![StorageRead],
+        bucket: None,
     }));
     store.insert_lease(&managed).unwrap();
     assert!(store.begin_gcloud_account_deletion(&account, 1).is_err());
@@ -330,4 +331,29 @@ fn old_journal_keeps_superseded_unverified_attempt_and_verified_account() {
     let pending = store.begin_gcloud_account_deletion(&accounts[1], 1).unwrap();
     store.finish_gcloud_account_deletion(&pending).unwrap();
     store.begin_gcloud_profile(&key, "asm-replacement", EMAIL, None).unwrap();
+}
+
+#[test]
+fn bucket_scoped_profile_is_a_separate_exact_tuple() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("profile.db")).unwrap();
+    let project_wide = key();
+    let with_bucket = |bucket: &str| GcloudProfileKey {
+        access: GcloudAccessRequest { bucket: Some(bucket.into()), ..project_wide.access.clone() }, ..project_wide.clone()
+    };
+    let state = with_bucket("state-bucket");
+    store.begin_gcloud_profile(&state, ACCOUNT, EMAIL, None).unwrap();
+    store.record_gcloud_profile_identity(&state, ACCOUNT, ID).unwrap();
+    for other in [&project_wide, &with_bucket("other-bucket")] {
+        assert_eq!(store.gcloud_profile(other).unwrap(), None);
+        assert!(store.mark_gcloud_profile_project_bound(other, ACCOUNT, ID).is_err());
+    }
+    // The same claims on the project are a different profile with their own account.
+    store.begin_gcloud_profile(&project_wide, "asm-account-two", EMAIL, None).unwrap();
+    assert!(store.begin_gcloud_profile(&state, "asm-account-three", EMAIL, None).is_err());
+    let accounts = store.list_gcloud_managed_accounts().unwrap();
+    assert_eq!(accounts.iter().map(|a| a.key.clone()).collect::<Vec<_>>(), [state.clone(), project_wide.clone()]);
+    assert_eq!(store.gcloud_profile_cleanup_resources(&state.generator_id, &state.account_subject, EMAIL).unwrap(), vec![
+        (state.access, ACCOUNT.into(), Some(ID.into())), (project_wide.access, "asm-account-two".into(), None),
+    ]);
 }

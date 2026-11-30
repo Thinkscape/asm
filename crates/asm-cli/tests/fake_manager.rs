@@ -823,6 +823,9 @@ fn launcher_fixture(scenario: &'static str) -> (Fake, Env) {
                         vec!["generated_credentials_v1", "secret_fields_v1", "github_explicit_scope_v1"],
                     _ => vec!["generated_credentials_v1", "secret_fields_v1", "github_explicit_scope_v1", "gcloud_access_v1"],
                 };
+                if scenario == "managed-google-v2" {
+                    capabilities.push("gcloud_access_v2");
+                }
                 if scenario.contains("-selected-") || (project_selection && !matches!(scenario,
                     "managed-google-project-only" | "managed-google-project-only-permission-drift"))
                 {
@@ -1723,6 +1726,41 @@ fn managed_google_requires_capability_and_an_unambiguous_provider_before_posting
     assert_eq!(mixed.status.code(), Some(2), "{}", text(&mixed.stderr));
     assert!(text(&mixed.stderr).contains("require separate asm exec commands"));
     assert!(posted(&f).is_empty());
+}
+
+#[test]
+fn state_repair_claims_need_a_v2_manager_and_send_the_exact_bucket() {
+    let (f, e) = launcher_fixture("managed-google");
+    for args in [
+        vec!["get", "--project", GCLOUD_PROJECT, "--bucket", "demo-state", "--permissions", "storage=write", GCLOUD_NAME, "Repair state"],
+        vec!["exec", "--project", GCLOUD_PROJECT, "--permissions", "monitoring=read", GCLOUD_NAME, "--", "/bin/true"],
+    ] {
+        let out = asm(&e, &args, "");
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("gcloud_access_v2; upgrade the manager"), "{}", text(&out.stderr));
+    }
+    assert!(posted(&f).is_empty());
+
+    let (f, e) = launcher_fixture("managed-google-v2");
+    let out = asm(&e, &[
+        "exec", "--project", GCLOUD_PROJECT, "--bucket", "gs://demo-state", "--permissions", "storage=write,monitoring=read",
+        "GOOGLE_OAUTH_ACCESS_TOKEN=CLOUDSDK_AUTH_ACCESS_TOKEN",
+        "--", "/bin/sh", "-c", "test \"$GOOGLE_OAUTH_ACCESS_TOKEN\" = fixture-gcloud-v1 && test -z \"$CLOUDSDK_AUTH_ACCESS_TOKEN\"",
+    ], "");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let sent = posted(&f);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["generation"], json!({"provider":"gcloud_access","scope":{
+        "project_id":GCLOUD_PROJECT,"permissions":["storage=write","monitoring=read"],"bucket":"demo-state"
+    }}));
+
+    let list = asm(&e, &["list", "--json"], "");
+    assert!(list.status.success(), "{}", text(&list.stderr));
+    let listed: Value = serde_json::from_slice(&list.stdout).unwrap();
+    let write = listed["gcloud_claims"].as_array().unwrap().iter().find(|c| c["claim"] == "storage=write").unwrap();
+    assert_eq!(write, &json!({"claim":"storage=write","role":"roles/storage.objectUser","binding":"bucket",
+        "oauth_scope":"https://www.googleapis.com/auth/devstorage.read_write",
+        "description":"create, overwrite and delete objects (e.g. Pulumi or Terraform state)"}));
 }
 
 #[test]

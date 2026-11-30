@@ -576,22 +576,30 @@ struct GcloudScopeRequestItem: Equatable, Sendable {
 enum GcloudPermissionItem: CaseIterable, Hashable, Sendable {
     case storageRead
     case storageCreate
+    case storageWrite
     case computeRead
     case runRead
     case logsRead
+    case monitoringRead
     case bigqueryMetadataRead
 
     var claim: String { CoreBridge.gcloudPermissionDetails(self).claim }
     var role: String { CoreBridge.gcloudPermissionDetails(self).role }
     var scope: String { CoreBridge.gcloudPermissionDetails(self).scope }
+    /// Bound on the request's bucket, when it names one, instead of the project.
+    var bucketScoped: Bool { CoreBridge.gcloudPermissionDetails(self).bucketScoped }
+    /// Valid only in a request that names a bucket.
+    var requiresBucket: Bool { CoreBridge.gcloudPermissionDetails(self).requiresBucket }
 
     var approvalTitle: LocalizedStringResource {
         switch self {
         case .storageRead: "Read Cloud Storage objects"
         case .storageCreate: "Create Cloud Storage objects"
+        case .storageWrite: "Create, overwrite and delete Cloud Storage objects"
         case .computeRead: "Read Compute Engine resources"
         case .runRead: "Read Cloud Run resources"
         case .logsRead: "Read Cloud Logging entries"
+        case .monitoringRead: "Read Cloud Monitoring dashboards, alerts and metrics"
         case .bigqueryMetadataRead: "Read BigQuery metadata"
         }
     }
@@ -600,10 +608,22 @@ enum GcloudPermissionItem: CaseIterable, Hashable, Sendable {
 struct GcloudAccessRequestItem: Equatable, Sendable {
     let projectID: String
     var permissions: [GcloudPermissionItem]
+    /// Cloud Storage bucket that every storage claim is bound on, instead of the project.
+    var bucket: String? = nil
+
+    /// Claims an operator may select for this request; bucket-only claims need a requested bucket.
+    var selectablePermissions: [GcloudPermissionItem] {
+        GcloudPermissionItem.allCases.filter { bucket != nil || !$0.requiresBucket }
+    }
 
     /// Use the reviewed project and retain protocol enum order when editing permissions.
+    /// The requested bucket is kept only while a storage claim remains selected.
     func selecting(projectID: String, permissions selection: Set<GcloudPermissionItem>) -> Self {
-        Self(projectID: projectID, permissions: GcloudPermissionItem.allCases.filter(selection.contains))
+        let permissions = GcloudPermissionItem.allCases.filter(selection.contains)
+        return Self(
+            projectID: projectID, permissions: permissions,
+            bucket: permissions.contains(where: \.bucketScoped) ? bucket : nil
+        )
     }
 }
 
@@ -806,6 +826,8 @@ struct GcloudProfilePlanItem: Equatable, Sendable {
     var serviceAccountUniqueID: String?
     var serviceAccountRole: String
     var projectRoles: [String]
+    var bucket: String?
+    var bucketRoles: [String]
     var scopes: [String]
     var adminPrincipal: String
     var messages: [String]
@@ -847,6 +869,7 @@ struct GcloudOwnedAccountItem: Identifiable, Equatable, Sendable {
     let accountUniqueID: String?
     let operatorEmail: String
     let permissions: [GcloudPermissionItem]
+    let bucket: String?
     let state: GcloudOwnedAccountStateItem
     let superseded: Bool
     let deletable: Bool

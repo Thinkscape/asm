@@ -29,7 +29,9 @@ pub struct ExecArgs {
     /// Proxy destination restrictions for static bindings only.
     #[arg(long, value_delimiter = ',')]
     hosts: Vec<String>,
-    #[arg(long)]
+    /// Why you need access, shown to the operator; at most 250 characters.
+    /// Defaults to "Run <command> with approved credentials".
+    #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
     #[command(flatten)]
     generation_args: GenerationArgs,

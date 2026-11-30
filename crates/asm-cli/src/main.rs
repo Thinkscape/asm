@@ -23,6 +23,9 @@ mod tls;
 
 use clap::{Parser, Subcommand};
 
+const BROWSER_GRANT_USAGE: &str =
+    "Browser grant: asm get --login-url URL --reason TEXT [--site HTTPS_ORIGIN] [--account USERNAME_OR_EMAIL]";
+
 #[derive(Parser)]
 #[command(
     name = "asm",
@@ -58,9 +61,17 @@ enum Command {
         json: bool,
     },
     /// Request a lease on a secret and write its files.
-    #[command(after_help = "Browser grant: asm get --login-url URL --reason TEXT [--site HTTPS_ORIGIN] [--account USERNAME_OR_EMAIL]")]
+    #[command(
+        after_help = BROWSER_GRANT_USAGE,
+        after_long_help = format!("{BROWSER_GRANT_USAGE}\n\n{}", requests::gcloud_claims_help()),
+    )]
     Get(requests::GetArgs),
     /// Run a command with approved credentials in its environment, without token files.
+    #[command(after_long_help = format!(
+        "{}\n\nPulumi and Terraform's Google provider and their GCS state backends read the token from\n\
+         GOOGLE_OAUTH_ACCESS_TOKEN: bind 'GOOGLE_OAUTH_ACCESS_TOKEN=CLOUDSDK_AUTH_ACCESS_TOKEN'.",
+        requests::gcloud_claims_help(),
+    ))]
     Exec(exec::ExecArgs),
     /// Change a secret; the new value is read from stdin.
     Update {

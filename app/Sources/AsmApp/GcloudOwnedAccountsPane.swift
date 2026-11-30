@@ -324,11 +324,24 @@ private struct GcloudOwnedAccountFacts: View {
                     GridRow { Text("Generator status"); Text(status.title) }
                 }
                 GridRow { Text("Provisioning sign-in"); Text(row.operatorEmail).textSelection(.enabled) }
-                GridRow(alignment: .top) {
-                    Text("Recorded project roles")
-                    VStack(alignment: .leading) {
-                        ForEach(row.permissions, id: \.self) { permission in
-                            Text(permission.role).font(.callout.monospaced()).textSelection(.enabled)
+                if !row.projectRoles.isEmpty {
+                    GridRow(alignment: .top) {
+                        Text("Recorded project roles")
+                        VStack(alignment: .leading) {
+                            ForEach(row.projectRoles, id: \.self) { role in
+                                Text(role).font(.callout.monospaced()).textSelection(.enabled)
+                            }
+                        }
+                    }
+                }
+                if let bucket = row.bucket {
+                    GridRow(alignment: .top) {
+                        Text("Recorded bucket roles")
+                        VStack(alignment: .leading) {
+                            ForEach(row.bucketRoles, id: \.self) { role in
+                                Text(role).font(.callout.monospaced()).textSelection(.enabled)
+                            }
+                            Text(verbatim: "gs://\(bucket)").font(.callout.monospaced()).textSelection(.enabled)
                         }
                     }
                 }
@@ -384,6 +397,9 @@ private struct GcloudAccountDeletionReview: View {
                     Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                         GridRow { Text("Service account"); Text(row.accountEmail) }
                         GridRow { Text("Project ID"); Text(row.projectID) }
+                        if let bucket = row.bucket {
+                            GridRow { Text("Storage bucket"); Text(verbatim: "gs://\(bucket)") }
+                        }
                         GridRow { Text("Numeric account ID"); Text(row.accountUniqueID ?? "").monospacedDigit() }
                     }
                     .textSelection(.enabled)
@@ -393,7 +409,7 @@ private struct GcloudAccountDeletionReview: View {
                         Text("Before contacting Google, ASM will stop delivery and remove the \(row.leases.count) active and ended leases listed below. The generator stays in ASM. Pending approvals for this profile require a fresh review.")
                     }
                     Text("If any of these leases use sentinels, ASM restarts its local proxy, briefly interrupting other proxy connections.")
-                    Text("ASM will request deletion in Google Cloud and may clean up this account’s recorded project role bindings. Deletion can affect services outside ASM that use this account. Copies of tokens already issued cannot be individually revoked and may remain usable until expiry.")
+                    Text("ASM will request deletion in Google Cloud and may clean up this account’s recorded project and bucket role bindings. Deletion can affect services outside ASM that use this account. Copies of tokens already issued cannot be individually revoked and may remain usable until expiry.")
                     Divider()
                     GcloudOwnedAccountLeases(leases: row.leases, title: "ASM leases to remove")
                 }
@@ -492,6 +508,15 @@ private extension GcloudOwnedAccountItem {
         components.path = "/iam-admin/serviceaccounts/details/\(id)"
         components.queryItems = [URLQueryItem(name: "project", value: projectID)]
         return components.url
+    }
+
+    /// Roles bound on the project; storage roles are bound on the bucket when one is recorded.
+    var projectRoles: [String] {
+        permissions.filter { bucket == nil || !$0.bucketScoped }.map(\.role)
+    }
+
+    var bucketRoles: [String] {
+        bucket == nil ? [] : permissions.filter(\.bucketScoped).map(\.role)
     }
 
     var reviewTitle: LocalizedStringKey {

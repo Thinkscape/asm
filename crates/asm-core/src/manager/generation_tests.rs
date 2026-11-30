@@ -26,6 +26,9 @@ const CONNECTION_ID: &str = "cloud-connection";
 const CONNECTION_ACCOUNT_ID: &str = "987654321";
 const OPERATOR_EMAIL: &str = "operator@example.test";
 const COMPUTE_SCOPE: &str = "https://www.googleapis.com/auth/compute.readonly";
+const STORAGE_WRITE_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.read_write";
+const GCLOUD_BUCKET: &str = "fixture-state";
+const BREAK_GLASS_BUCKET_BINDING: &str = "user:owner@example.test";
 const RESUME_KEY: [u8; 32] = [7; 32];
 
 #[derive(Default)]
@@ -37,6 +40,7 @@ struct ManagedIam {
     project_policy: Option<Value>,
     account_policy: Option<Value>,
     deleted: bool,
+    bucket_policy: Option<Value>,
     fail_delete: bool,
     writes: Vec<&'static str>,
 }
@@ -170,6 +174,8 @@ fn respond(mut stream: TcpStream, state: Arc<ProviderState>) {
         state.wait_for_release();
         let scopes = if form[0].1.starts_with("isolated-child-managed-broad-") {
             format!("{COMPUTE_SCOPE} {GCLOUD_SCOPE}")
+        } else if form[0].1.starts_with("isolated-child-managed-state-") {
+            STORAGE_WRITE_SCOPE.into()
         } else if form[0].1.starts_with("isolated-child-legacy-broad-") {
             format!("{GCLOUD_OTHER_SCOPE} {GCLOUD_SCOPE}")
         } else { GCLOUD_SCOPE.into() };
@@ -191,6 +197,10 @@ fn respond(mut stream: TcpStream, state: Arc<ProviderState>) {
         assert_eq!(authorization, "isolated-parent");
         assert_eq!(quota_project, GCLOUD_PROJECT);
         (200, json!({ "name": "projects/123456", "projectId": GCLOUD_PROJECT }).to_string())
+    } else if first.contains(" /storage/v1/b/") {
+        assert_eq!(authorization, "isolated-parent");
+        assert_eq!(quota_project, GCLOUD_PROJECT);
+        managed_bucket_response(&state.managed_iam, &first, &body)
     } else if first.contains("IamPolicy") || first.ends_with("/serviceAccounts HTTP/1.1")
         || first.ends_with("/serviceAccounts/987654321 HTTP/1.1")
     {
@@ -311,6 +321,30 @@ fn managed_iam_response(iam: &Mutex<ManagedIam>, request: &str, body: &[u8], quo
             policy
         }
         _ => panic!("unexpected managed IAM request: {request}"),
+    };
+    (200, response.to_string())
+}
+
+/// The bucket holds the operator's own grant; ASM may only add its account's role.
+fn managed_bucket_response(iam: &Mutex<ManagedIam>, request: &str, body: &[u8]) -> (u16, String) {
+    let mut iam = lock(iam);
+    let operator_binding = json!({"role":"roles/storage.admin","members":[BREAK_GLASS_BUCKET_BINDING]});
+    let response = match request.strip_suffix(" HTTP/1.1").unwrap() {
+        "GET /storage/v1/b/fixture-state?fields=name%2CprojectNumber" =>
+            json!({"name": GCLOUD_BUCKET, "projectNumber": "123456"}),
+        "GET /storage/v1/b/fixture-state/iam?optionsRequestedPolicyVersion=3" => iam.bucket_policy.clone()
+            .unwrap_or_else(|| json!({"kind":"storage#policy","etag":"CAE=","bindings":[operator_binding]})),
+        "PUT /storage/v1/b/fixture-state/iam" => {
+            let policy: Value = serde_json::from_slice(body).unwrap();
+            let member = format!("serviceAccount:{}", iam.account_email.as_deref().unwrap());
+            assert_eq!(policy, json!({"kind":"storage#policy","etag":"CAE=","version":3,"bindings":[
+                operator_binding, {"role":"roles/storage.objectUser","members":[member]},
+            ]}));
+            iam.writes.push("bind bucket roles");
+            iam.bucket_policy = Some(policy.clone());
+            policy
+        }
+        _ => panic!("unexpected bucket request: {request}"),
     };
     (200, response.to_string())
 }
@@ -501,6 +535,7 @@ case "$1:$2:$3" in
       case "$7" in
         --scopes={COMPUTE_SCOPE},{GCLOUD_SCOPE}) kind=broad ;;
         --scopes={GCLOUD_SCOPE}) kind=storage ;;
+        --scopes={STORAGE_WRITE_SCOPE}) kind=state ;;
         *) exit 7 ;;
       esac
       printf 'isolated-child-managed-%s-%s-%s\n' "$kind" '{project}' "${{PWD##*/}}"
@@ -633,7 +668,7 @@ fn gcloud_conditional(f: &Fixture, lease_id_value: &str, version: u64) -> Reques
 }
 
 fn managed_access(permissions: &[GcloudPermission]) -> GcloudAccessRequest {
-    GcloudAccessRequest { project_id: GCLOUD_PROJECT.into(), permissions: permissions.into() }
+    GcloudAccessRequest { project_id: GCLOUD_PROJECT.into(), permissions: permissions.into(), bucket: None }
 }
 
 fn managed_body(f: &Fixture, access: GcloudAccessRequest) -> RequestBody {
@@ -2459,4 +2494,41 @@ fn generation_google_expired_authorization_evicts_delivery_and_requires_sign_in(
     assert!(activity.iter().any(|r| r.kind == "revocation_unsupported"));
     assert!(!activity.iter().any(|r| r.detail.as_ref().is_some_and(|d| d.contains("SDK diagnostic"))));
     assert!(lock(&f.provider.state.revoked).is_empty());
+}
+
+#[test]
+fn managed_google_bucket_profile_binds_storage_write_only_on_the_requested_bucket() {
+    let f = Fixture::new();
+    f.install_connection();
+    let state = GcloudAccessRequest { bucket: Some(GCLOUD_BUCKET.into()), ..managed_access(&[GcloudPermission::StorageWrite]) };
+    let pending = f.request(managed_body(&f, state.clone())).unwrap();
+    let decision = managed_approval(GcloudAccessGrant::Requested { access: state.clone() });
+    let plan = f.core.gcloud_profile_plan(pending.request_id.clone(), decision.clone()).unwrap();
+    assert!(plan.project_roles.is_empty(), "storage=write is never a project role");
+    assert_eq!(plan.bucket.as_deref(), Some(GCLOUD_BUCKET));
+    assert_eq!(plan.bucket_roles, ["roles/storage.objectUser"]);
+    assert_eq!(plan.scopes, [STORAGE_WRITE_SCOPE]);
+    assert!(lock(&f.provider.state.managed_iam).writes.is_empty(), "preparation is a read-only review");
+
+    f.core.gcloud_approve_profile(&pending.request_id, &plan.plan_id.unwrap(), decision).unwrap();
+    {
+        let iam = lock(&f.provider.state.managed_iam);
+        // No project policy write: the only role binding is on the bucket, beside the operator's own grant.
+        assert_eq!(iam.writes, ["create account", "bind bucket roles", "bind account impersonation"]);
+        assert!(iam.project_policy.is_none());
+    }
+    let first = get(f.core.request_state(&f.host.id, &pending.request_id).unwrap());
+    assert!(first.files[0].content.starts_with("isolated-child-managed-state-"));
+    assert_eq!(first.generation.as_ref().unwrap().grant, GenerationGrant::GcloudAccess(GcloudAccessGrant::Issued {
+        access: state.clone(), service_account_unique_id: CONNECTION_ACCOUNT_ID.into(), service_account_email: plan.service_account_email,
+    }));
+
+    // storage=write covers a narrower storage claim on the same bucket, never the whole project.
+    let read = GcloudAccessRequest { permissions: vec![GcloudPermission::StorageRead], ..state };
+    let covered = get(f.request(managed_body(&f, read)).unwrap());
+    assert!(covered.broader_lease_reuse);
+    assert_eq!(covered.lease_id, first.lease_id);
+    let project_wide = managed_access(&[GcloudPermission::StorageRead]);
+    assert_eq!(f.request(managed_body(&f, project_wide)).unwrap().status, RequestStatus::Pending);
+    assert_eq!(f.issued(), 1);
 }

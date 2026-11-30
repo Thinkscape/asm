@@ -19,6 +19,10 @@ const GET_ACCOUNT: &str = "Google Cloud profile service account verification";
 const DELETE_ACCOUNT: &str = "Google Cloud profile service account deletion";
 const GET_PROJECT_POLICY: &str = "Google Cloud project IAM policy verification";
 const SET_PROJECT_POLICY: &str = "Google Cloud project IAM policy update";
+const GET_BUCKET_POLICY: &str = "Google Cloud Storage bucket IAM policy verification";
+const SET_BUCKET_POLICY: &str = "Google Cloud Storage bucket IAM policy update";
+const GET_PROJECT: &str = "Google Cloud project lookup";
+const GET_BUCKET: &str = "Google Cloud Storage bucket lookup";
 const GET_ACCOUNT_POLICY: &str = "Google Cloud service account IAM policy verification";
 const SET_ACCOUNT_POLICY: &str = "Google Cloud service account IAM policy update";
 pub(crate) const TOKEN_CREATOR: &str = "roles/iam.serviceAccountTokenCreator";
@@ -75,8 +79,8 @@ impl GcloudHttp {
     }
 
     /// Only the manager's journal may supply this target. Once deletion or
-    /// absence is confirmed, prune only project-policy entries whose deleted
-    /// principal proves the same immutable ID, never live email principals.
+    /// absence is confirmed, prune only project- and bucket-policy entries whose
+    /// deleted principal proves the same immutable ID, never live email principals.
     pub(crate) fn delete_profile_account(
         &self,
         token: &str,
@@ -121,51 +125,137 @@ impl GcloudHttp {
             }
         }
 
-        let target = PolicyTarget::Project(account.project_id);
-        let mut policy = self.read_profile_policy(token, target)?;
         let member = format!("deleted:serviceAccount:{}?uid={}", account.email, account.unique_id);
-        if !policy.remove_deleted_profile_member(access, &member) {
+        let project = PolicyTarget::Project(account.project_id);
+        self.prune_deleted_member(token, project, &access.project_roles(), &member, identity, &mut before_write)?;
+        if let Some(bucket) = access.bucket.as_deref() {
+            let target = PolicyTarget::Bucket { project: account.project_id, bucket };
+            self.prune_deleted_member(token, target, &access.bucket_roles(), &member, identity, &mut before_write)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the deleted principal from the profile's unconditional role
+    /// bindings. A bucket that no longer exists has no policy left to clean.
+    fn prune_deleted_member(
+        &self,
+        token: &str,
+        target: PolicyTarget<'_>,
+        roles: &[&str],
+        member: &str,
+        identity: &GcloudIdentity,
+        before_write: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let response = self.send_policy_read(token, target)?;
+        if matches!(target, PolicyTarget::Bucket { .. }) && response.status() == StatusCode::NOT_FOUND {
+            return confirm_bucket_absent(response);
+        }
+        let (operation, permission) = target.read_operation();
+        let mut policy = parse_policy(response, operation, permission, token)?;
+        if !policy.remove_deleted_profile_member(roles, member) {
             return Ok(());
         }
         if self.identity(token)? != *identity {
             return Err(sign_in_again());
         }
-        let applied = self.write_profile_policy(token, target, policy, before_write)?;
+        let applied = self.write_profile_policy(token, target, policy, &mut *before_write)?;
         if applied.bindings.iter().any(|binding| {
-            binding.profile_role(access) && binding.members.iter().any(|candidate| candidate == &member)
+            binding.profile_role(roles) && binding.members.iter().any(|candidate| candidate == member)
         }) {
-            return Err(failed(SET_PROJECT_POLICY, "Google did not confirm removal of the deleted profile principal"));
+            return Err(failed(target.write_operation().0, "Google did not confirm removal of the deleted profile principal"));
         }
         Ok(())
     }
 
-    pub(crate) fn apply_profile_project_roles(
+    /// Bind the reviewed roles to the profile account: project roles on the
+    /// project and, with a bucket, storage roles on that bucket only. Each
+    /// policy write is gated by `before_write`.
+    pub(crate) fn apply_profile_roles(
         &self,
         token: &str,
         access: &GcloudAccessRequest,
         unique_id: &str,
         email: &str,
-        before_write: impl FnOnce() -> Result<()>,
+        mut before_write: impl FnMut() -> Result<()>,
     ) -> Result<()> {
         access.validate()?;
         let account = PinnedAccount::new(&access.project_id, unique_id, email)?;
         let member = format!("serviceAccount:{email}");
-        let target = PolicyTarget::Project(account.project_id);
+        let bucket = access.bucket.as_deref().map(|bucket| PolicyTarget::Bucket { project: account.project_id, bucket });
+        if let Some(PolicyTarget::Bucket { bucket, .. }) = bucket {
+            // Never bind a bucket outside the approved project, and check before any write.
+            self.verify_bucket_project(token, account.project_id, bucket)?;
+        }
+        let project = PolicyTarget::Project(account.project_id);
+        self.apply_roles(token, project, &access.project_roles(), account, &member, &mut before_write)?;
+        if let Some(target) = bucket {
+            self.apply_roles(token, target, &access.bucket_roles(), account, &member, &mut before_write)?;
+        }
+        Ok(())
+    }
+
+    fn apply_roles(
+        &self,
+        token: &str,
+        target: PolicyTarget<'_>,
+        roles: &[&str],
+        account: PinnedAccount<'_>,
+        member: &str,
+        before_write: &mut impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         let mut policy = self.read_profile_policy(token, target)?;
-        let found = policy.project_roles(access, account, &member)?;
+        let found = policy.profile_roles(roles, account, member, target)?;
         // Check the immutable ID after reading the policy, as close as possible
         // to the write. IAM allow-policy membership itself is written by email.
         self.verify_pinned_account(token, account)?;
-        if all_project_roles_found(access, found) {
+        if all_roles_found(roles, found) {
             return Ok(());
         }
-        for (index, permission) in access.permissions.iter().enumerate() {
+        for (index, role) in roles.iter().enumerate() {
             if found & (1 << index) == 0 {
-                policy.add_member(permission.role(), &member);
+                policy.add_member(role, member);
             }
         }
-        let applied = self.write_profile_policy(token, target, policy, before_write)?;
-        require_project_roles(&applied, access, account, &member)
+        let applied = self.write_profile_policy(token, target, policy, &mut *before_write)?;
+        require_roles(&applied, roles, account, member, target)
+    }
+
+    /// Google must report the bucket in the approved project, by project number.
+    fn verify_bucket_project(&self, token: &str, project_id: &str, bucket: &str) -> Result<()> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Project {
+            name: String,
+            project_id: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Bucket {
+            name: String,
+            project_number: String,
+        }
+
+        let url = endpoint(&format!("https://cloudresourcemanager.googleapis.com/v3/projects/{project_id}"));
+        let response = send(self.management(Method::GET, url, token, project_id), GET_PROJECT)?;
+        let project: Project = decode(
+            authorized(response, GET_PROJECT, "resourcemanager.projects.get", token)?, GET_PROJECT, ACCOUNT_RESPONSE,
+        )?;
+        let number = project.name.strip_prefix("projects/")
+            .filter(|number| project.project_id == project_id && validate_unique_id(number).is_ok())
+            .ok_or_else(|| malformed(GET_PROJECT))?;
+        let mut url = endpoint(&format!("https://storage.googleapis.com/storage/v1/b/{bucket}"));
+        url.query_pairs_mut().append_pair("fields", "name,projectNumber");
+        let response = send(self.management(Method::GET, url, token, project_id), GET_BUCKET)?;
+        let found: Bucket = decode(
+            authorized(response, GET_BUCKET, "storage.buckets.get", token)?, GET_BUCKET, ACCOUNT_RESPONSE,
+        )?;
+        if found.name != bucket {
+            return Err(malformed(GET_BUCKET));
+        }
+        if found.project_number != number {
+            return Err(failed(GET_BUCKET, &format!("bucket {bucket} does not belong to project {project_id}; ASM binds buckets only in the approved project")));
+        }
+        Ok(())
     }
 
     pub(crate) fn apply_profile_token_creator(
@@ -194,7 +284,8 @@ impl GcloudHttp {
         require_token_creator(&applied, &member)
     }
 
-    pub(crate) fn verify_profile_project_roles(
+    /// Verify the account and its reviewed project and bucket bindings.
+    pub(crate) fn verify_profile_roles(
         &self,
         token: &str,
         access: &GcloudAccessRequest,
@@ -204,7 +295,7 @@ impl GcloudHttp {
         access.validate()?;
         let account = PinnedAccount::new(&access.project_id, unique_id, email)?;
         self.verify_pinned_account(token, account)?;
-        self.check_project_roles(token, access, account)
+        self.check_profile_roles(token, access, account)
     }
 
     pub(crate) fn verify_profile_token_creator(
@@ -236,7 +327,7 @@ impl GcloudHttp {
         let account = PinnedAccount::new(&access.project_id, unique_id, email)?;
         let member = human_member(identity)?;
         self.verify_pinned_account(token, account)?;
-        self.check_project_roles(token, access, account)?;
+        self.check_profile_roles(token, access, account)?;
         self.check_token_creator(token, account, &member)
     }
 
@@ -257,14 +348,20 @@ impl GcloudHttp {
         current.checked(account.project_id, account.email, account.unique_id, GET_ACCOUNT)
     }
 
-    fn check_project_roles(
+    fn check_profile_roles(
         &self,
         token: &str,
         access: &GcloudAccessRequest,
         account: PinnedAccount<'_>,
     ) -> Result<()> {
-        let policy = self.read_profile_policy(token, PolicyTarget::Project(account.project_id))?;
-        require_project_roles(&policy, access, account, &format!("serviceAccount:{}", account.email))
+        let member = format!("serviceAccount:{}", account.email);
+        let project = PolicyTarget::Project(account.project_id);
+        require_roles(&self.read_profile_policy(token, project)?, &access.project_roles(), account, &member, project)?;
+        if let Some(bucket) = access.bucket.as_deref() {
+            let target = PolicyTarget::Bucket { project: account.project_id, bucket };
+            require_roles(&self.read_profile_policy(token, target)?, &access.bucket_roles(), account, &member, target)?;
+        }
+        Ok(())
     }
 
     fn check_token_creator(&self, token: &str, account: PinnedAccount<'_>, member: &str) -> Result<()> {
@@ -273,27 +370,29 @@ impl GcloudHttp {
     }
 
     fn read_profile_policy(&self, token: &str, target: PolicyTarget<'_>) -> Result<IamPolicy> {
-        let mut url = target.url(":getIamPolicy");
-        let (operation, permission, request) = match target {
-            PolicyTarget::Project(project) => (
-                GET_PROJECT_POLICY,
-                "resourcemanager.projects.getIamPolicy",
-                self.management(Method::POST, url, token, project)
-                    .json(&json!({"options": {"requestedPolicyVersion": 3}})),
-            ),
+        let (operation, permission) = target.read_operation();
+        parse_policy(self.send_policy_read(token, target)?, operation, permission, token)
+    }
+
+    fn send_policy_read(&self, token: &str, target: PolicyTarget<'_>) -> Result<Response> {
+        let request = match target {
+            PolicyTarget::Project(project) => self.management(Method::POST, target.url(":getIamPolicy"), token, project)
+                .json(&json!({"options": {"requestedPolicyVersion": 3}})),
+            PolicyTarget::Bucket { project, .. } => {
+                let mut url = target.url("");
+                url.query_pairs_mut().append_pair("optionsRequestedPolicyVersion", "3");
+                self.management(Method::GET, url, token, project)
+            }
             PolicyTarget::Account(account) => {
                 // Unlike Resource Manager, IAM v1 expects a query and no body. Google's
                 // front end answers a bodyless POST without Content-Length with HTTP 411.
+                let mut url = target.url(":getIamPolicy");
                 url.query_pairs_mut().append_pair("options.requestedPolicyVersion", "3");
-                (
-                    GET_ACCOUNT_POLICY,
-                    "iam.serviceAccounts.getIamPolicy",
-                    self.management(Method::POST, url, token, account.project_id)
-                        .header(reqwest::header::CONTENT_LENGTH, 0),
-                )
+                self.management(Method::POST, url, token, account.project_id)
+                    .header(reqwest::header::CONTENT_LENGTH, 0)
             }
         };
-        parse_policy(send(request, operation)?, operation, permission, token)
+        send(request, target.read_operation().0)
     }
 
     fn write_profile_policy(
@@ -303,13 +402,16 @@ impl GcloudHttp {
         mut policy: IamPolicy,
         before_write: impl FnOnce() -> Result<()>,
     ) -> Result<IamPolicy> {
-        let (operation, permission) = match target {
-            PolicyTarget::Project(_) => (SET_PROJECT_POLICY, "resourcemanager.projects.setIamPolicy"),
-            PolicyTarget::Account(_) => (SET_ACCOUNT_POLICY, "iam.serviceAccounts.setIamPolicy"),
-        };
+        let (operation, permission) = target.write_operation();
         policy.version = Some(3);
-        let request = self.management(Method::POST, target.url(":setIamPolicy"), token, target.project())
-            .json(&SetPolicy { policy: &policy, update_mask: "bindings,etag" });
+        let request = match target {
+            // Cloud Storage replaces the whole policy; its etag guards concurrent changes.
+            PolicyTarget::Bucket { project, .. } => self.management(Method::PUT, target.url(""), token, project)
+                .json(&policy),
+            PolicyTarget::Project(_) | PolicyTarget::Account(_) =>
+                self.management(Method::POST, target.url(":setIamPolicy"), token, target.project())
+                    .json(&SetPolicy { policy: &policy, update_mask: "bindings,etag" }),
+        };
         before_write()?;
         let response = send(request, operation)?;
         if matches!(response.status(), StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED) {
@@ -392,13 +494,15 @@ impl ProfileAccountResponse {
 #[derive(Clone, Copy)]
 enum PolicyTarget<'a> {
     Project(&'a str),
+    /// A bucket in the approved project, which also pays for the request.
+    Bucket { project: &'a str, bucket: &'a str },
     Account(PinnedAccount<'a>),
 }
 
 impl<'a> PolicyTarget<'a> {
     fn project(self) -> &'a str {
         match self {
-            Self::Project(project) => project,
+            Self::Project(project) | Self::Bucket { project, .. } => project,
             Self::Account(account) => account.project_id,
         }
     }
@@ -406,7 +510,33 @@ impl<'a> PolicyTarget<'a> {
     fn url(self, suffix: &str) -> Url {
         match self {
             Self::Project(project) => endpoint(&format!("https://cloudresourcemanager.googleapis.com/v3/projects/{project}{suffix}")),
+            Self::Bucket { bucket, .. } => endpoint(&format!("https://storage.googleapis.com/storage/v1/b/{bucket}/iam{suffix}")),
             Self::Account(account) => account.url(suffix),
+        }
+    }
+
+    /// The operation name and the permission a reader needs.
+    fn read_operation(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Project(_) => (GET_PROJECT_POLICY, "resourcemanager.projects.getIamPolicy"),
+            Self::Bucket { .. } => (GET_BUCKET_POLICY, "storage.buckets.getIamPolicy"),
+            Self::Account(_) => (GET_ACCOUNT_POLICY, "iam.serviceAccounts.getIamPolicy"),
+        }
+    }
+
+    fn write_operation(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Project(_) => (SET_PROJECT_POLICY, "resourcemanager.projects.setIamPolicy"),
+            Self::Bucket { .. } => (SET_BUCKET_POLICY, "storage.buckets.setIamPolicy"),
+            Self::Account(_) => (SET_ACCOUNT_POLICY, "iam.serviceAccounts.setIamPolicy"),
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Project(_) => "project",
+            Self::Bucket { .. } => "bucket",
+            Self::Account(_) => "service account",
         }
     }
 }
@@ -424,8 +554,9 @@ struct IamPolicy {
     etag: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bindings: Vec<IamBinding>,
-    // Send audit configuration and unrecognized fields back unmodified. The
-    // update mask also limits which top-level fields Google may change.
+    // Send audit configuration and unrecognized fields back unmodified. For
+    // project and account policies the update mask also limits which top-level
+    // fields Google may change; Cloud Storage ignores its `kind` and `resourceId`.
     #[serde(flatten)]
     other: Map<String, Value>,
 }
@@ -445,8 +576,8 @@ impl IamBinding {
         self.condition.is_some()
     }
 
-    fn profile_role(&self, access: &GcloudAccessRequest) -> bool {
-        !self.conditional() && access.permissions.iter().any(|permission| permission.role() == self.role)
+    fn profile_role(&self, roles: &[&str]) -> bool {
+        !self.conditional() && roles.contains(&self.role.as_str())
     }
 }
 
@@ -488,8 +619,12 @@ impl IamPolicy {
         Ok(())
     }
 
-    fn project_roles(&self, access: &GcloudAccessRequest, account: PinnedAccount<'_>, member: &str) -> Result<u64> {
-        let drift = || failed(GET_PROJECT_POLICY, "the profile service account has an unexpected, duplicate, or conditional direct project binding");
+    /// Bit `i` is set when `member` holds `roles[i]` directly. Any other,
+    /// duplicate or conditional binding of the account on this resource is drift.
+    fn profile_roles(&self, roles: &[&str], account: PinnedAccount<'_>, member: &str, target: PolicyTarget<'_>) -> Result<u64> {
+        let drift = || failed(target.read_operation().0, &format!(
+            "the profile service account has an unexpected, duplicate, or conditional direct {} binding", target.noun(),
+        ));
         let mut found = 0u64;
         for binding in &self.bindings {
             let mut exact = false;
@@ -506,8 +641,7 @@ impl IamPolicy {
                 }
             }
             if !exact { continue; }
-            let index = access.permissions.iter().position(|permission| permission.role() == binding.role)
-                .ok_or_else(drift)?;
+            let index = roles.iter().position(|role| *role == binding.role).ok_or_else(drift)?;
             let bit = 1u64.checked_shl(index as u32).ok_or_else(drift)?;
             if binding.conditional() || found & bit != 0 {
                 return Err(drift());
@@ -517,10 +651,10 @@ impl IamPolicy {
         Ok(found)
     }
 
-    fn remove_deleted_profile_member(&mut self, access: &GcloudAccessRequest, member: &str) -> bool {
+    fn remove_deleted_profile_member(&mut self, roles: &[&str], member: &str) -> bool {
         let mut changed = false;
         self.bindings.retain_mut(|binding| {
-            if binding.profile_role(access) {
+            if binding.profile_role(roles) {
                 let previous = binding.members.len();
                 binding.members.retain(|candidate| candidate != member);
                 changed |= previous != binding.members.len();
@@ -559,15 +693,15 @@ impl IamPolicy {
     }
 }
 
-fn all_project_roles_found(access: &GcloudAccessRequest, found: u64) -> bool {
-    found.count_ones() as usize == access.permissions.len()
+fn all_roles_found(roles: &[&str], found: u64) -> bool {
+    found.count_ones() as usize == roles.len()
 }
 
-fn require_project_roles(policy: &IamPolicy, access: &GcloudAccessRequest, account: PinnedAccount<'_>, member: &str) -> Result<()> {
-    if all_project_roles_found(access, policy.project_roles(access, account, member)?) {
+fn require_roles(policy: &IamPolicy, roles: &[&str], account: PinnedAccount<'_>, member: &str, target: PolicyTarget<'_>) -> Result<()> {
+    if all_roles_found(roles, policy.profile_roles(roles, account, member, target)?) {
         Ok(())
     } else {
-        Err(failed(GET_PROJECT_POLICY, "the profile service account is missing an approved direct project binding"))
+        Err(failed(target.read_operation().0, &format!("the profile service account is missing an approved direct {} binding", target.noun())))
     }
 }
 
@@ -614,6 +748,37 @@ fn confirm_not_found(response: Response, operation: &str) -> Result<()> {
     let body: ResponseBody = decode(response, operation, ACCOUNT_RESPONSE)?;
     if body.error.code != 404 || body.error.status != "NOT_FOUND" || body.error.message.trim().is_empty() {
         return Err(malformed(operation));
+    }
+    Ok(())
+}
+
+/// Cloud Storage's structured "bucket not found": code 404 with Google's
+/// `NOT_FOUND` status or a `notFound` reason. Anything else is not absence.
+fn confirm_bucket_absent(response: Response) -> Result<()> {
+    #[derive(Deserialize)]
+    struct ResponseBody {
+        error: StorageError,
+    }
+    #[derive(Deserialize)]
+    struct StorageError {
+        code: u16,
+        message: String,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        errors: Vec<StorageReason>,
+    }
+    #[derive(Deserialize)]
+    struct StorageReason {
+        reason: String,
+    }
+
+    let body: ResponseBody = decode(response, GET_BUCKET_POLICY, ACCOUNT_RESPONSE)?;
+    let error = body.error;
+    if error.code != 404 || error.message.trim().is_empty()
+        || !(error.status.as_deref() == Some("NOT_FOUND") || error.errors.iter().any(|e| e.reason == "notFound"))
+    {
+        return Err(malformed(GET_BUCKET_POLICY));
     }
     Ok(())
 }

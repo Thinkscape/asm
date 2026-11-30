@@ -1,6 +1,6 @@
 use super::*;
 use asm_proto::error::ErrorCode;
-use asm_proto::generators::GcloudPermission::{ComputeRead, StorageRead};
+use asm_proto::generators::GcloudPermission::{ComputeRead, MonitoringRead, StorageRead, StorageWrite};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{self, Receiver};
@@ -27,6 +27,15 @@ const SET_ACCOUNT_POLICY_PATH: &str = "/v1/projects/test-project/serviceAccounts
 const GET_PROJECT_POLICY_PATH: &str = "/v3/projects/test-project:getIamPolicy";
 const SET_PROJECT_POLICY_PATH: &str = "/v3/projects/test-project:setIamPolicy";
 const USERINFO_PATH: &str = "/v1/userinfo";
+const BUCKET: &str = "test-state-bucket";
+const PROJECT_NUMBER: &str = "415104041262";
+const OBJECT_USER: &str = "roles/storage.objectUser";
+const MONITORING: &str = "roles/monitoring.viewer";
+const BREAK_GLASS: &str = "user:break-glass@example.com";
+const GET_PROJECT_PATH: &str = "/v3/projects/test-project";
+const GET_BUCKET_PATH: &str = "/storage/v1/b/test-state-bucket?fields=name%2CprojectNumber";
+const BUCKET_POLICY_PATH: &str = "/storage/v1/b/test-state-bucket/iam";
+const GET_BUCKET_POLICY_PATH: &str = "/storage/v1/b/test-state-bucket/iam?optionsRequestedPolicyVersion=3";
 
 struct Exchange {
     method: &'static str,
@@ -74,6 +83,15 @@ impl Exchange {
 
     fn set_policy(path: &'static str, policy: Value, response: Value) -> Self {
         Self::post(path, Some(json!({"policy": policy, "updateMask": "bindings,etag"})), response)
+    }
+
+    /// Cloud Storage replaces a bucket's whole policy with the PUT body.
+    fn put_bucket_policy(policy: Value, response: Value) -> Self {
+        Self { method: "PUT", path: BUCKET_POLICY_PATH, body: Some(policy), status: 200, response }
+    }
+
+    fn get_bucket_policy(response: Value) -> Self {
+        Self::get(GET_BUCKET_POLICY_PATH, response)
     }
 }
 
@@ -165,7 +183,7 @@ fn exchange_request(exchange: &Exchange, stream: &mut TcpStream) {
 }
 
 fn access() -> GcloudAccessRequest {
-    let mut access = GcloudAccessRequest { project_id: PROJECT.into(), permissions: vec![StorageRead, ComputeRead] };
+    let mut access = GcloudAccessRequest { project_id: PROJECT.into(), permissions: vec![StorageRead, ComputeRead], bucket: None };
     access.canonicalize().unwrap();
     access
 }
@@ -228,7 +246,7 @@ fn provision_and_verify_use_only_the_planned_account_roles_and_human() {
         assert_eq!(created.unique_id, UNIQUE_ID);
         assert_eq!(created.email, ACCOUNT_EMAIL);
         let mut checked = 0;
-        http.apply_profile_project_roles(TOKEN, &access(), &created.unique_id, &created.email, || {
+        http.apply_profile_roles(TOKEN, &access(), &created.unique_id, &created.email, || {
             checked += 1;
             Ok(())
         }).unwrap();
@@ -272,7 +290,7 @@ fn refuses_unapproved_project_account_and_invalid_human_before_requests() {
     loopback(vec![], |http| {
         assert_eq!(http.create_profile_account(TOKEN, PROJECT, "../new-account").unwrap_err().code, ErrorCode::Invalid);
         assert_eq!(http.verify_profile_account(TOKEN, PROJECT, "102030/keys", ACCOUNT_EMAIL).unwrap_err().code, ErrorCode::Invalid);
-        assert_eq!(http.apply_profile_project_roles(TOKEN, &other_project, UNIQUE_ID, ACCOUNT_EMAIL, || {
+        assert_eq!(http.apply_profile_roles(TOKEN, &other_project, UNIQUE_ID, ACCOUNT_EMAIL, || {
             panic!("profile account must belong to the approved project")
         }).unwrap_err().code, ErrorCode::Invalid);
         assert_eq!(http.apply_profile_token_creator(TOKEN, PROJECT, UNIQUE_ID, ACCOUNT_EMAIL, &wrong_human, || {
@@ -336,10 +354,10 @@ fn resumes_missing_approved_bindings_and_noops_after_a_successful_write() {
         Exchange::get_account_policy(previous_account_policy.clone()), Exchange::account(),
         Exchange::account(), Exchange::get_account_policy(previous_account_policy),
     ], |http| {
-        assert!(http.verify_profile_project_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL)
+        assert!(http.verify_profile_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL)
             .unwrap_err().message.contains("missing an approved"));
-        http.apply_profile_project_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL, || Ok(())).unwrap();
-        http.apply_profile_project_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL, || panic!("exact project policy must not be rewritten")).unwrap();
+        http.apply_profile_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL, || Ok(())).unwrap();
+        http.apply_profile_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL, || panic!("exact project policy must not be rewritten")).unwrap();
         http.apply_profile_token_creator(TOKEN, PROJECT, UNIQUE_ID, ACCOUNT_EMAIL, &identity(), || panic!("exact Token Creator must not be rewritten")).unwrap();
         http.verify_profile_token_creator(TOKEN, PROJECT, UNIQUE_ID, ACCOUNT_EMAIL, &identity()).unwrap();
     });
@@ -360,9 +378,9 @@ fn fails_closed_on_extra_conditional_or_duplicate_direct_project_role() {
             Exchange::account(), Exchange::get_project_policy(current.clone()),
             Exchange::get_project_policy(current),
         ], |http| {
-            let error = http.verify_profile_project_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL).unwrap_err();
+            let error = http.verify_profile_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL).unwrap_err();
             assert!(error.message.contains("unexpected, duplicate, or conditional"));
-            assert!(http.apply_profile_project_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL, || {
+            assert!(http.apply_profile_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL, || {
                 panic!("project drift cannot be repaired by a provisioning retry")
             }).is_err());
         });
@@ -383,7 +401,7 @@ fn malformed_or_unversioned_conditional_policies_are_never_written() {
         json!({"etag": "ACAB", "version": 1, "bindings": [{"role": STORAGE, "members":["user:other@example.com"], "condition":{"expression":"true"}}]}),
     ] {
         loopback(vec![Exchange::get_project_policy(bad)], |http| {
-            assert!(http.apply_profile_project_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL, || panic!("malformed IAM policy must not be written"))
+            assert!(http.apply_profile_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL, || panic!("malformed IAM policy must not be written"))
                 .unwrap_err().message.contains("malformed or incomplete"));
         });
     }
@@ -406,7 +424,7 @@ fn missing_etag_or_conditional_human_grant_blocks_token_creator_write() {
 #[test]
 fn stale_confirmation_or_changed_subject_stops_before_any_policy_set() {
     loopback(vec![Exchange::get_project_policy(json!({"etag":"ACAB"})), Exchange::account()], |http| {
-        let error = http.apply_profile_project_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL, || {
+        let error = http.apply_profile_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL, || {
             Err(CoreError::invalid("stale confirmation"))
         }).unwrap_err();
         assert_eq!(error.message, "stale confirmation");
@@ -436,7 +454,7 @@ fn no_stale_policy_retry_and_no_success_from_incomplete_write_ack() {
             Exchange::get_project_policy(json!({"etag":"ACAB"})), Exchange::account(),
             Exchange { status, ..Exchange::set_policy(SET_PROJECT_POLICY_PATH, expected_write.clone(), response) },
         ], |http| {
-            let error = http.apply_profile_project_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL, || Ok(())).unwrap_err();
+            let error = http.apply_profile_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL, || Ok(())).unwrap_err();
             assert_eq!(error.code, if status == 401 { ErrorCode::Unauthorized } else { ErrorCode::VaultUnavailable });
             assert!(!error.message.contains(TOKEN));
         });
@@ -460,7 +478,7 @@ fn failed_policy_write_reports_googles_message_but_never_an_echoed_token() {
             Exchange::get_project_policy(json!({"etag":"ACAB"})), Exchange::account(),
             Exchange { status: 400, ..Exchange::set_policy(SET_PROJECT_POLICY_PATH, expected_write.clone(), response) },
         ], |http| {
-            let error = http.apply_profile_project_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL, || Ok(())).unwrap_err();
+            let error = http.apply_profile_roles(TOKEN, &access(), UNIQUE_ID, ACCOUNT_EMAIL, || Ok(())).unwrap_err();
             assert_eq!(error.code, ErrorCode::VaultUnavailable);
             assert!(error.message.contains(expected), "{}", error.message);
             assert!(!error.message.contains(TOKEN));
@@ -650,4 +668,162 @@ fn absent_account_retries_only_the_uid_specific_policy_cleanup_and_requires_posi
             }
         });
     }
+}
+
+fn bucket_access() -> GcloudAccessRequest {
+    let mut access = GcloudAccessRequest {
+        project_id: PROJECT.into(), permissions: vec![MonitoringRead, StorageWrite], bucket: Some(BUCKET.into()),
+    };
+    access.canonicalize().unwrap();
+    access
+}
+
+fn bucket_lookups(project: Value, bucket: Value) -> Vec<Exchange> {
+    vec![Exchange::get(GET_PROJECT_PATH, project), Exchange::get(GET_BUCKET_PATH, bucket)]
+}
+
+fn project_lookup() -> Value {
+    json!({"name": format!("projects/{PROJECT_NUMBER}"), "projectId": PROJECT, "state": "ACTIVE"})
+}
+
+fn bucket_lookup(project_number: &str) -> Value {
+    json!({"name": BUCKET, "projectNumber": project_number})
+}
+
+#[test]
+fn bucket_profile_binds_storage_only_on_the_approved_bucket_and_keeps_every_other_member() {
+    // The break-glass owner and unrelated grants on both resources round-trip unchanged.
+    let project = json!({
+        "etag": "ACAB", "version": 1,
+        "bindings": [
+            binding("roles/owner", BREAK_GLASS),
+            {"role": OBJECT_USER, "members": ["group:deployers@example.com"]},
+            binding(MONITORING, "user:oncall@example.com"),
+        ],
+    });
+    let mut project_write = project.clone();
+    project_write["version"] = json!(3);
+    project_write["bindings"][2]["members"].as_array_mut().unwrap().push(json!(ACCOUNT_MEMBER));
+    let mut project_result = project_write.clone();
+    project_result["etag"] = json!("AQAB");
+    let bucket = json!({
+        "kind": "storage#policy", "resourceId": "projects/_/buckets/test-state-bucket", "etag": "CAE=", "version": 1,
+        "bindings": [
+            {"role": "roles/storage.legacyBucketOwner", "members": ["projectEditor:test-project", "projectOwner:test-project"]},
+            {"role": "roles/storage.legacyBucketReader", "members": ["projectViewer:test-project"]},
+            binding("roles/storage.admin", BREAK_GLASS),
+        ],
+    });
+    let mut bucket_write = bucket.clone();
+    bucket_write["version"] = json!(3);
+    bucket_write["bindings"].as_array_mut().unwrap().push(binding(OBJECT_USER, ACCOUNT_MEMBER));
+    let mut bucket_result = bucket_write.clone();
+    bucket_result["etag"] = json!("CAI=");
+    let mut steps = bucket_lookups(project_lookup(), bucket_lookup(PROJECT_NUMBER));
+    steps.extend([
+        Exchange::get_project_policy(project), Exchange::account(),
+        Exchange::set_policy(SET_PROJECT_POLICY_PATH, project_write, project_result.clone()),
+        Exchange::get_bucket_policy(bucket), Exchange::account(),
+        Exchange::put_bucket_policy(bucket_write, bucket_result.clone()),
+        // Verification reads both policies; only provisioning resolves the bucket's project.
+        Exchange::account(), Exchange::get_project_policy(project_result), Exchange::get_bucket_policy(bucket_result),
+    ]);
+    loopback(steps, |http| {
+        let mut writes = 0;
+        http.apply_profile_roles(TOKEN, &bucket_access(), UNIQUE_ID, ACCOUNT_EMAIL, || {
+            writes += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(writes, 2);
+        http.verify_profile_roles(TOKEN, &bucket_access(), UNIQUE_ID, ACCOUNT_EMAIL).unwrap();
+    });
+}
+
+#[test]
+fn bucket_outside_the_approved_project_is_refused_before_any_policy_is_read() {
+    let mut other_project = project_lookup();
+    other_project["projectId"] = json!("other-project");
+    let mut renamed = bucket_lookup(PROJECT_NUMBER);
+    renamed["name"] = json!("other-bucket");
+    for (steps, message) in [
+        (bucket_lookups(project_lookup(), bucket_lookup("999999999999")), "does not belong to project test-project"),
+        (bucket_lookups(project_lookup(), renamed), "malformed or incomplete"),
+        (vec![Exchange::get(GET_PROJECT_PATH, other_project)], "malformed or incomplete"),
+        (vec![Exchange::get(GET_PROJECT_PATH, project_lookup()),
+            Exchange { status: 403, ..Exchange::get(GET_BUCKET_PATH, json!({"error": TOKEN})) }], "storage.buckets.get"),
+    ] {
+        loopback(steps, |http| {
+            let error = http.apply_profile_roles(TOKEN, &bucket_access(), UNIQUE_ID, ACCOUNT_EMAIL, || {
+                panic!("no IAM write before the bucket is proven to be in the approved project")
+            }).unwrap_err();
+            assert!(error.message.contains(message), "{}", error.message);
+            assert!(!error.message.contains(TOKEN));
+        });
+    }
+}
+
+#[test]
+fn bucket_profile_fails_closed_on_project_wide_storage_or_bucket_drift() {
+    let exact_project = json!({"etag": "ACAB", "version": 1, "bindings": [binding(MONITORING, ACCOUNT_MEMBER)]});
+    let mut project_storage = exact_project.clone();
+    project_storage["bindings"].as_array_mut().unwrap().push(binding(OBJECT_USER, ACCOUNT_MEMBER));
+    loopback(vec![Exchange::account(), Exchange::get_project_policy(project_storage)], |http| {
+        let error = http.verify_profile_roles(TOKEN, &bucket_access(), UNIQUE_ID, ACCOUNT_EMAIL).unwrap_err();
+        assert!(error.message.contains("unexpected, duplicate, or conditional direct project binding"), "{}", error.message);
+    });
+    for (bucket, message) in [
+        (json!({"etag": "CAE=", "bindings": [binding("roles/storage.admin", ACCOUNT_MEMBER)]}), "unexpected, duplicate, or conditional direct bucket binding"),
+        (json!({"etag": "CAE=", "bindings": [binding("roles/storage.admin", BREAK_GLASS)]}), "missing an approved direct bucket binding"),
+    ] {
+        loopback(vec![
+            Exchange::account(), Exchange::get_project_policy(exact_project.clone()), Exchange::get_bucket_policy(bucket),
+        ], |http| {
+            let error = http.verify_profile_roles(TOKEN, &bucket_access(), UNIQUE_ID, ACCOUNT_EMAIL).unwrap_err();
+            assert!(error.message.contains(message), "{}", error.message);
+        });
+    }
+}
+
+#[test]
+fn deletion_prunes_the_deleted_principal_from_the_bucket_and_skips_a_deleted_bucket() {
+    let project = json!({"etag": "ACAB", "bindings": [binding("roles/owner", BREAK_GLASS), binding(MONITORING, DELETED_MEMBER)]});
+    let project_write = json!({"etag": "ACAB", "version": 3, "bindings": [binding("roles/owner", BREAK_GLASS)]});
+    let bucket = json!({"etag": "CAE=", "bindings": [
+        {"role": OBJECT_USER, "members": [DELETED_MEMBER, "group:deployers@example.com"]},
+        binding("roles/storage.admin", BREAK_GLASS),
+    ]});
+    let bucket_write = json!({"etag": "CAE=", "version": 3, "bindings": [
+        binding(OBJECT_USER, "group:deployers@example.com"), binding("roles/storage.admin", BREAK_GLASS),
+    ]});
+    let missing_bucket = json!({"error": {"code": 404, "message": "The specified bucket does not exist.",
+        "errors": [{"message": "The specified bucket does not exist.", "domain": "global", "reason": "notFound"}]}});
+    for bucket_steps in [
+        vec![Exchange::get_bucket_policy(bucket), Exchange::userinfo(SUBJECT), Exchange::put_bucket_policy(bucket_write, json!({"etag": "CAI="}))],
+        vec![Exchange { status: 404, ..Exchange::get_bucket_policy(missing_bucket) }],
+    ] {
+        let writes_expected = if bucket_steps.len() == 3 { 2 } else { 1 };
+        let mut steps = vec![
+            Exchange::userinfo(SUBJECT), Exchange { status: 404, ..Exchange::get(ACCOUNT_PATH, not_found()) },
+            Exchange::get_project_policy(project.clone()), Exchange::userinfo(SUBJECT),
+            Exchange::set_policy(SET_PROJECT_POLICY_PATH, project_write.clone(), json!({"etag": "AQAB"})),
+        ];
+        steps.extend(bucket_steps);
+        loopback(steps, |http| {
+            let mut writes = 0;
+            http.delete_profile_account(TOKEN, &bucket_access(), UNIQUE_ID, ACCOUNT_EMAIL, &identity(), || {
+                writes += 1;
+                Ok(())
+            }).unwrap();
+            assert_eq!(writes, writes_expected);
+        });
+    }
+    // A bare 404 is not evidence that the bucket and its policy are gone.
+    loopback(vec![
+        Exchange::userinfo(SUBJECT), Exchange { status: 404, ..Exchange::get(ACCOUNT_PATH, not_found()) },
+        Exchange::get_project_policy(json!({"etag": "AQAB"})),
+        Exchange { status: 404, ..Exchange::get_bucket_policy(json!({})) },
+    ], |http| {
+        let error = http.delete_profile_account(TOKEN, &bucket_access(), UNIQUE_ID, ACCOUNT_EMAIL, &identity(), || Ok(())).unwrap_err();
+        assert!(error.message.contains("malformed or incomplete"), "{}", error.message);
+    });
 }

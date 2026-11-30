@@ -151,12 +151,17 @@ pub(crate) struct GeneratorTarget {
 }
 
 impl GeneratorTarget {
+    /// A reviewed selection may switch project or edit claims only as negotiated.
+    /// It keeps the requested bucket or drops it with every storage claim, and a
+    /// bucket never moves to another project.
     pub(super) fn allows_reviewed_gcloud_access(&self, selected: &GcloudAccessRequest) -> bool {
         let Some(GenerationRequest::GcloudAccess(requested)) = &self.requested_generation else {
             return false;
         };
-        (selected.project_id == requested.project_id || self.operator_selected_gcloud_project)
+        (selected.project_id == requested.project_id
+            || (self.operator_selected_gcloud_project && selected.bucket.is_none()))
             && (selected.permissions == requested.permissions || self.operator_selected_grant)
+            && selected.keeps_bucket_of(requested)
     }
 }
 
@@ -3323,5 +3328,34 @@ mod tests {
         let config = proxy_config(&core);
         assert!(!config.contains("auth_file"), "{config}");
         core.shutdown();
+    }
+
+    #[test]
+    fn reviewed_google_selection_keeps_the_requested_bucket_in_the_requested_project() {
+        use asm_proto::generators::GcloudPermission::{LogsRead, StorageRead, StorageWrite};
+        let access = |project: &str, permissions: &[_], bucket: Option<&str>| GcloudAccessRequest {
+            project_id: project.into(), permissions: permissions.to_vec(), bucket: bucket.map(Into::into),
+        };
+        let requested = access("state-project", &[StorageWrite, LogsRead], Some("state-bucket"));
+        let target = |grant, project| GeneratorTarget {
+            requested_name: "CLOUDSDK_AUTH_ACCESS_TOKEN".into(), output_name: "CLOUDSDK_AUTH_ACCESS_TOKEN".into(),
+            pinned_generator_id: None, candidates: Vec::new(),
+            requested_generation: Some(GenerationRequest::GcloudAccess(requested.clone())),
+            operator_selected_grant: grant, operator_selected_gcloud_project: project,
+        };
+        let both = target(true, true);
+        for (selected, allowed) in [
+            (requested.clone(), true),
+            (access("state-project", &[StorageRead, LogsRead], Some("state-bucket")), true),
+            (access("state-project", &[LogsRead], None), true),
+            (access("other-project", &[LogsRead], None), true),
+            (access("state-project", &[StorageRead], None), false),
+            (access("state-project", &[StorageWrite], Some("other-bucket")), false),
+            (access("other-project", &[StorageWrite, LogsRead], Some("state-bucket")), false),
+        ] {
+            assert_eq!(both.allows_reviewed_gcloud_access(&selected), allowed, "{selected:?}");
+        }
+        assert!(target(false, false).allows_reviewed_gcloud_access(&requested));
+        assert!(!target(false, true).allows_reviewed_gcloud_access(&access("state-project", &[LogsRead], None)));
     }
 }

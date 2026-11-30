@@ -228,17 +228,38 @@ asm exec --project my-staging-project --permissions compute=read \
   CLOUDSDK_AUTH_ACCESS_TOKEN -- gcloud compute instances list --project=my-staging-project
 ```
 
-The first `--project` describes the requested grant; the argument after `--` tells the consumer which resources to query. The supported claims are `storage=read`, `storage=create`, `compute=read`, `run=read`, `logs=read`, and `bigquery=metadata-read`. Use a comma-separated list for a combination; arbitrary IAM role names, OAuth scopes, and wildcard claims are not accepted for a connection. A role on the **project** is not a restriction to one bucket or resource.
+The first `--project` describes the requested grant; the argument after `--` tells the consumer which resources to query. Use a comma-separated list for a combination; arbitrary IAM role names, OAuth scopes, and wildcard claims are not accepted for a connection, and an unknown claim fails locally with the closest supported one. `asm exec --help` and `asm list --json` (`gcloud_claims`) list the claims:
 
-The Google popup preselects the requested project and marks the requested access in each service’s permission menu. Storage read and create can be granted independently or together. With a compatible client, the operator can check another active project visible to the signed-in connection. This **switches** the grant to that project; it does not add a second project or rewrite the command after `--`. If the list cannot be loaded, the requested project remains available. As on GitHub, **Generate token** approves the current selection directly. Pinned renewals keep the approved grant.
+| Claim | Role | Granted on |
+|---|---|---|
+| `storage=read` | `roles/storage.objectViewer` | project, or `--bucket` |
+| `storage=create` | `roles/storage.objectCreator` (cannot overwrite or delete) | project, or `--bucket` |
+| `storage=write` | `roles/storage.objectUser` (create, overwrite, delete) | `--bucket` only |
+| `compute=read` | `roles/compute.viewer` | project |
+| `run=read` | `roles/run.viewer` | project |
+| `logs=read` | `roles/logging.viewer` | project |
+| `monitoring=read` | `roles/monitoring.viewer` | project |
+| `bigquery=metadata-read` | `roles/bigquery.metadataViewer` | project |
 
-**First use:** expand **IAM changes on approval** to see the proposed keyless service account, its project-level roles, and who can mint tokens. **Generate token** authorizes those durable changes and the lease. **Deny** makes no changes and delivers nothing. The administrator needs sufficient Google permissions. If setup succeeds but issuance fails, the cloud resources may remain; ASM reports the failure rather than substituting another credential. Later approvals for the same profile do not recreate it.
+A role on the **project** is not a restriction to one bucket or resource. `--bucket NAME` grants every storage claim of the request on that one bucket instead, through the bucket's own IAM policy; the manager first checks that Google reports the bucket in the approved project. `storage=write` is only available with a bucket and already includes read and create. For example, repairing Pulumi state in a GCS backend (Pulumi and Terraform read the token from `GOOGLE_OAUTH_ACCESS_TOKEN`, for both the Google provider and the `gs://` backend):
+
+```sh
+asm exec --project my-staging-project --bucket my-staging-pulumi-state \
+  --permissions storage=write,monitoring=read --reason 'Refresh drifted dashboard state' \
+  'GOOGLE_OAUTH_ACCESS_TOKEN=CLOUDSDK_AUTH_ACCESS_TOKEN' -- pulumi refresh --stack staging --target URN
+```
+
+Bucket scoping, `storage=write` and `monitoring=read` need a manager that advertises `gcloud_access_v2`; an older manager is never sent such a request (`manager does not support gcloud_access_v2; upgrade the manager`).
+
+The Google popup preselects the requested project and marks the requested access in each service’s permission menu. Storage read and create can be granted independently or together; write replaces both and is offered only for a request that names a bucket. The popup shows that bucket. The operator can drop the storage claims, which also drops the bucket, but cannot change or add a bucket. With a compatible client, the operator can check another active project visible to the signed-in connection, except for a request that names a bucket. This **switches** the grant to that project; it does not add a second project or rewrite the command after `--`. If the list cannot be loaded, the requested project remains available. As on GitHub, **Generate token** approves the current selection directly. Pinned renewals keep the approved grant.
+
+**First use:** expand **IAM changes on approval** to see the proposed keyless service account, its project roles and bucket roles, and who can mint tokens. **Generate token** authorizes those durable changes and the lease. **Deny** makes no changes and delivers nothing. The administrator needs sufficient Google permissions (for a bucket, `storage.buckets.get`, `storage.buckets.getIamPolicy` and `storage.buckets.setIamPolicy` on it). Project and bucket policy writes read the current policy and add only the profile's service account; every other binding and member, including the administrator's own, is written back unchanged. The only binding ASM gives the signed-in administrator is Token Creator on the ASM-created account itself. If setup succeeds but issuance fails, the cloud resources may remain; ASM reports the failure rather than substituting another credential. Later approvals for the same profile do not recreate it; a bucket-scoped profile is a different profile, with its own account, from the same claims on the whole project.
 
 The agent receives a short-lived token for the profile's service account, never your sign-in token. IAM inheritance and changes outside ASM can affect effective access. A Google token is not itself restricted to a project. Ending a lease stops ASM delivery but does not revoke a released Google token, delete the account, or undo IAM bindings.
 
-To decommission an ASM-created account, open **Settings → Generators → Google Service Accounts**. The tab bar appears when a Google Cloud generator is configured or the local provisioning journal contains an account record. Removing the last generator does not hide its recorded accounts. Select a row to see the immutable Google account ID, project, permissions and dependent leases, or open the account directly in Google Cloud Console. ASM will not delete an account by name alone.
+To decommission an ASM-created account, open **Settings → Generators → Google Service Accounts**. The tab bar appears when a Google Cloud generator is configured or the local provisioning journal contains an account record. Removing the last generator does not hide its recorded accounts. Select a row to see the immutable Google account ID, project, bucket, permissions and dependent leases, or open the account directly in Google Cloud Console. ASM will not delete an account by name alone.
 
-**Delete Account** requires a separate confirmation. It removes all local leases for that Google identity, including ended leases, and deletes the account in Google Cloud. Other workloads using that account can also lose access. If cloud cleanup fails, the leases are not restored: review the error and retry the same account from the ledger. Removing a generator is different: it does not delete its cloud accounts.
+**Delete Account** requires a separate confirmation. It removes all local leases for that Google identity, including ended leases, deletes the account in Google Cloud and removes its deleted principal from the recorded project and bucket role bindings. Other workloads using that account can also lose access. If cloud cleanup fails, the leases are not restored: review the error and retry the same account from the ledger. Removing a generator is different: it does not delete its cloud accounts.
 
 Existing generators bound to a service account remain separate legacy configurations; an existing lease does not gain managed-profile issuance rights. `--gcloud-scope` is for that legacy workflow, not an alternative to managed `--project` and `--permissions`. Paired hosts do not need gcloud to acquire credentials. `GOOGLE_APPLICATION_CREDENTIALS` expects a credential file, not the bearer token.
 

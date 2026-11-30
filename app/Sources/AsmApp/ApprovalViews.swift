@@ -1530,6 +1530,8 @@ private struct GeneratedGetApproval: View {
     private var projectLookupKey: GcloudProjectLookupKey? {
         let presentation = model.approvalPresentation
         guard !detail.sentinelRequired, detail.operatorSelectedGcloudProject, let original = managedAccess,
+              // The bucket belongs to the requested project, so a bucket request keeps its project.
+              original.bucket == nil,
               let selected, selected.choice.ceiling == .gcloudAccess(.requested(access: original)),
               gcloudSetup.isPresented(presentation) else { return nil }
         return GcloudProjectLookupKey(
@@ -1558,7 +1560,7 @@ private struct GeneratedGetApproval: View {
               selected.choice.ceiling == .gcloudAccess(.requested(access: original)) else { return nil }
         let access = detail.operatorSelectedGrant
             ? original.selecting(projectID: projectID, permissions: claims.gcloudPermissions)
-            : GcloudAccessRequestItem(projectID: projectID, permissions: original.permissions)
+            : GcloudAccessRequestItem(projectID: projectID, permissions: original.permissions, bucket: original.bucket)
         guard !access.permissions.isEmpty else { return nil }
         return GcloudSetupTarget(
             requestID: context.request.id, requestExpiry: context.request.expiresAt,
@@ -1990,7 +1992,7 @@ private struct GeneratorApprovalSection: View {
                 if case let .gcloudAccess(scope)? = request {
                     let editable = operatorSelectedGrant && selected != nil
                     GcloudAccessClaimsEditor(
-                        request: scope, allowed: editable ? GcloudPermissionItem.allCases : [],
+                        request: scope, allowed: editable ? scope.selectablePermissions : [],
                         selection: editable ? $claims.gcloudPermissions : .constant(Set(scope.permissions)),
                         projects: projects, selectedProjectID: selectedProjectID,
                         selectProject: selectProject, reloadProjects: reloadProjects

@@ -380,9 +380,11 @@ pub struct GcloudScopeRequest {
 pub enum GcloudPermission {
     StorageRead,
     StorageCreate,
+    StorageWrite,
     ComputeRead,
     RunRead,
     LogsRead,
+    MonitoringRead,
     BigqueryMetadataRead,
 }
 
@@ -391,9 +393,11 @@ impl From<protocol::GcloudPermission> for GcloudPermission {
         match permission {
             protocol::GcloudPermission::StorageRead => Self::StorageRead,
             protocol::GcloudPermission::StorageCreate => Self::StorageCreate,
+            protocol::GcloudPermission::StorageWrite => Self::StorageWrite,
             protocol::GcloudPermission::ComputeRead => Self::ComputeRead,
             protocol::GcloudPermission::RunRead => Self::RunRead,
             protocol::GcloudPermission::LogsRead => Self::LogsRead,
+            protocol::GcloudPermission::MonitoringRead => Self::MonitoringRead,
             protocol::GcloudPermission::BigqueryMetadataRead => Self::BigqueryMetadataRead,
         }
     }
@@ -404,9 +408,11 @@ impl From<GcloudPermission> for protocol::GcloudPermission {
         match permission {
             GcloudPermission::StorageRead => Self::StorageRead,
             GcloudPermission::StorageCreate => Self::StorageCreate,
+            GcloudPermission::StorageWrite => Self::StorageWrite,
             GcloudPermission::ComputeRead => Self::ComputeRead,
             GcloudPermission::RunRead => Self::RunRead,
             GcloudPermission::LogsRead => Self::LogsRead,
+            GcloudPermission::MonitoringRead => Self::MonitoringRead,
             GcloudPermission::BigqueryMetadataRead => Self::BigqueryMetadataRead,
         }
     }
@@ -417,6 +423,10 @@ pub struct GcloudPermissionDetails {
     pub claim: String,
     pub role: String,
     pub scope: String,
+    /// The role is bound on the request's bucket when it names one.
+    pub bucket_scoped: bool,
+    /// The claim is valid only with a bucket.
+    pub requires_bucket: bool,
 }
 
 #[uniffi::export]
@@ -426,6 +436,8 @@ pub fn gcloud_permission_details(permission: GcloudPermission) -> GcloudPermissi
         claim: permission.claim().into(),
         role: permission.role().into(),
         scope: permission.scope().into(),
+        bucket_scoped: permission.bucket_scoped(),
+        requires_bucket: permission.binding() == protocol::GcloudClaimBinding::Bucket,
     }
 }
 
@@ -433,6 +445,8 @@ pub fn gcloud_permission_details(permission: GcloudPermission) -> GcloudPermissi
 pub struct GcloudAccessRequest {
     pub project_id: String,
     pub permissions: Vec<GcloudPermission>,
+    /// Storage claims' roles are bound on this bucket instead of the project.
+    pub bucket: Option<String>,
 }
 
 impl From<protocol::GcloudAccessRequest> for GcloudAccessRequest {
@@ -440,6 +454,7 @@ impl From<protocol::GcloudAccessRequest> for GcloudAccessRequest {
         Self {
             project_id: access.project_id,
             permissions: access.permissions.into_iter().map(Into::into).collect(),
+            bucket: access.bucket,
         }
     }
 }
@@ -449,6 +464,7 @@ impl From<GcloudAccessRequest> for protocol::GcloudAccessRequest {
         Self {
             project_id: access.project_id,
             permissions: access.permissions.into_iter().map(Into::into).collect(),
+            bucket: access.bucket,
         }
     }
 }
@@ -928,6 +944,9 @@ pub struct GcloudProfilePlan {
     pub service_account_unique_id: Option<String>,
     pub service_account_role: String,
     pub project_roles: Vec<String>,
+    /// The bucket that receives `bucket_roles`; `None` binds every role on the project.
+    pub bucket: Option<String>,
+    pub bucket_roles: Vec<String>,
     pub scopes: Vec<String>,
     pub admin_principal: String,
     pub messages: Vec<String>,
@@ -945,6 +964,8 @@ impl std::fmt::Debug for GcloudProfilePlan {
             .field("service_account_unique_id", &self.service_account_unique_id)
             .field("service_account_role", &self.service_account_role)
             .field("project_roles", &self.project_roles)
+            .field("bucket", &self.bucket)
+            .field("bucket_roles", &self.bucket_roles)
             .field("scopes", &self.scopes)
             .field("admin_principal", &self.admin_principal)
             .field("messages", &self.messages)
@@ -964,6 +985,8 @@ impl From<crate::manager::gcloud_profiles::GcloudProfilePlan> for GcloudProfileP
             service_account_unique_id: plan.service_account_unique_id,
             service_account_role: plan.service_account_role,
             project_roles: plan.project_roles,
+            bucket: plan.bucket,
+            bucket_roles: plan.bucket_roles,
             scopes: plan.scopes,
             admin_principal: plan.admin_principal,
             messages: plan.messages,
@@ -1007,6 +1030,8 @@ pub struct GcloudOwnedAccount {
     pub account_unique_id: Option<String>,
     pub operator_email: String,
     pub permissions: Vec<GcloudPermission>,
+    /// The bucket that holds the storage claims' roles.
+    pub bucket: Option<String>,
     pub state: GcloudOwnedAccountState,
     pub superseded: bool,
     pub deletable: bool,
@@ -2425,6 +2450,7 @@ mod generator_ffi_tests {
                 GcloudPermission::StorageCreate,
                 GcloudPermission::ComputeRead,
             ],
+            bucket: None,
         };
         let canonical = GcloudAccessRequest {
             permissions: vec![GcloudPermission::StorageCreate, GcloudPermission::ComputeRead],
@@ -2438,6 +2464,18 @@ mod generator_ffi_tests {
         });
         assert!(protocol::GenerationRequest::try_from(GenerationRequest::GcloudAccess {
             access: GcloudAccessRequest { permissions: vec![], ..access.clone() },
+        }).is_err());
+        let bucket = GcloudAccessRequest {
+            permissions: vec![GcloudPermission::StorageWrite],
+            bucket: Some("state-bucket".into()),
+            ..access.clone()
+        };
+        assert_eq!(protocol::GcloudAccessRequest::from(bucket.clone()).bucket.as_deref(), Some("state-bucket"));
+        assert_eq!(GenerationRequest::from(protocol::GenerationRequest::try_from(GenerationRequest::GcloudAccess {
+            access: bucket.clone(),
+        }).unwrap()), GenerationRequest::GcloudAccess { access: bucket.clone() });
+        assert!(protocol::GenerationRequest::try_from(GenerationRequest::GcloudAccess {
+            access: GcloudAccessRequest { bucket: None, ..bucket },
         }).is_err());
 
         let selection = GenerationSelection {
@@ -2486,14 +2524,22 @@ mod generator_ffi_tests {
             service_account_email: "managed@test-project.iam.gserviceaccount.com".into(),
             service_account_unique_id: None,
             service_account_role: "roles/iam.serviceAccountTokenCreator".into(),
-            project_roles: vec!["roles/storage.objectViewer".into()],
-            scopes: vec!["https://www.googleapis.com/auth/devstorage.read_only".into()],
+            project_roles: vec![],
+            bucket: Some("state-bucket".into()),
+            bucket_roles: vec!["roles/storage.objectUser".into()],
+            scopes: vec!["https://www.googleapis.com/auth/devstorage.read_write".into()],
             admin_principal: "user:operator@example.com".into(),
             messages: vec!["Google resources outlive ASM leases.".into()],
         });
-        let metadata = gcloud_permission_details(GcloudPermission::StorageRead);
-        assert_eq!(metadata.claim, "storage=read");
-        assert_eq!(plan.project_roles, [metadata.role]);
+        let metadata = gcloud_permission_details(GcloudPermission::StorageWrite);
+        assert_eq!(metadata.claim, "storage=write");
+        assert!(metadata.bucket_scoped && metadata.requires_bucket);
+        let read = gcloud_permission_details(GcloudPermission::StorageRead);
+        assert!(read.bucket_scoped && !read.requires_bucket);
+        assert!(!gcloud_permission_details(GcloudPermission::MonitoringRead).bucket_scoped);
+        assert!(plan.project_roles.is_empty());
+        assert_eq!(plan.bucket.as_deref(), Some("state-bucket"));
+        assert_eq!(plan.bucket_roles, [metadata.role]);
         assert_eq!(plan.scopes, [metadata.scope]);
         assert_eq!(plan.admin_principal, "user:operator@example.com");
         assert_eq!(plan.service_account_role, "roles/iam.serviceAccountTokenCreator");

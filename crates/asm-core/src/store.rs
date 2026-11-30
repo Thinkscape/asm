@@ -194,11 +194,30 @@ impl GcloudProfileKey {
     fn permissions(&self) -> Result<String> {
         profile_permissions(&self.access)
     }
+
+    fn bucket(&self) -> &str {
+        profile_bucket(&self.access)
+    }
 }
 
 fn profile_permissions(access: &GcloudAccessRequest) -> Result<String> {
     access.validate()?;
     Ok(serde_json::to_string(&access.permissions)?)
+}
+
+/// The journal stores "no bucket" as '' so the uniqueness index compares it.
+fn profile_bucket(access: &GcloudAccessRequest) -> &str {
+    access.bucket.as_deref().unwrap_or_default()
+}
+
+fn decode_profile_access(project_id: String, permissions: &str, bucket: String) -> Result<GcloudAccessRequest> {
+    let access = GcloudAccessRequest {
+        project_id,
+        permissions: serde_json::from_str(permissions)?,
+        bucket: (!bucket.is_empty()).then_some(bucket),
+    };
+    access.validate()?;
+    Ok(access)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -918,8 +937,8 @@ impl Store {
         let row = self.db().query_row(
             "SELECT account_id, admin_email, unique_id, phase, deletion_state FROM gcloud_profiles
              WHERE generator_id = ?1 AND account_subject = ?2 AND project_id = ?3
-                 AND permissions = ?4 AND superseded = 0 AND deletion_state != 2",
-            params![generator_id, account_subject, access.project_id, permissions],
+                 AND permissions = ?4 AND bucket = ?5 AND superseded = 0 AND deletion_state != 2",
+            params![generator_id, account_subject, access.project_id, permissions, profile_bucket(access)],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)?)),
         ).optional()?;
         match row {
@@ -961,18 +980,14 @@ impl Store {
     ) -> Result<Vec<GcloudManagedAccount>> {
         let sql = format!(
             "SELECT rowid, generator_id, account_subject, project_id, permissions, account_id,
-                    admin_email, unique_id, phase, superseded, deletion_state
+                    admin_email, unique_id, phase, superseded, deletion_state, bucket
              FROM gcloud_profiles {filter} ORDER BY project_id, account_id"
         );
         let mut stmt = db.prepare(&sql)?;
         let mut rows = stmt.query(args)?;
         let mut accounts = Vec::new();
         while let Some(row) = rows.next()? {
-            let access = GcloudAccessRequest {
-                project_id: row.get(3)?,
-                permissions: serde_json::from_str(&row.get::<_, String>(4)?)?,
-            };
-            access.validate()?;
+            let access = decode_profile_access(row.get(3)?, &row.get::<_, String>(4)?, row.get(11)?)?;
             let profile = decode_gcloud_profile(row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)?;
             let superseded: bool = row.get(9)?;
             let deletion = match row.get::<_, i64>(10)? {
@@ -1081,17 +1096,17 @@ impl Store {
     ) -> Result<Vec<(GcloudAccessRequest, String, Option<String>)>> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT project_id, permissions, account_id, unique_id FROM gcloud_profiles
+            "SELECT project_id, permissions, account_id, unique_id, bucket FROM gcloud_profiles
              WHERE generator_id = ?1 AND account_subject = ?2 AND admin_email = ?3 AND deletion_state != 2
              ORDER BY project_id, account_id",
         )?;
         let rows = stmt.query_map(params![generator_id, account_subject, admin_email], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?, r.get::<_, String>(4)?))
         })?;
         rows.map(|row| {
-            let (project_id, permissions, account_id, unique_id) = row?;
-            let access = GcloudAccessRequest { project_id, permissions: serde_json::from_str(&permissions)? };
-            access.validate()?;
+            let (project_id, permissions, account_id, unique_id, bucket) = row?;
+            let access = decode_profile_access(project_id, &permissions, bucket)?;
             validate_profile_account_id(&account_id)?;
             if let Some(id) = &unique_id {
                 crate::generator::gcloud::validate_unique_id(id)?;
@@ -1115,18 +1130,18 @@ impl Store {
             let changed = tx.execute(
                 "UPDATE gcloud_profiles SET superseded = 1
                  WHERE generator_id = ?1 AND account_subject = ?2 AND project_id = ?3
-                     AND permissions = ?4 AND account_id = ?5 AND superseded = 0 AND phase = 0
+                     AND permissions = ?4 AND bucket = ?6 AND account_id = ?5 AND superseded = 0 AND phase = 0
                      AND deletion_state = 0",
-                params![key.generator_id, key.account_subject, key.access.project_id, permissions, superseded],
+                params![key.generator_id, key.account_subject, key.access.project_id, permissions, superseded, key.bucket()],
             )?;
             if changed != 1 {
                 return Err(profile_changed());
             }
         }
         tx.execute(
-            "INSERT INTO gcloud_profiles(generator_id, account_subject, project_id, permissions, account_id, admin_email)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![key.generator_id, key.account_subject, key.access.project_id, permissions, account_id, admin_email],
+            "INSERT INTO gcloud_profiles(generator_id, account_subject, project_id, permissions, bucket, account_id, admin_email)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![key.generator_id, key.account_subject, key.access.project_id, permissions, key.bucket(), account_id, admin_email],
         )?;
         tx.commit()?;
         Ok(())
@@ -1166,10 +1181,10 @@ impl Store {
         let changed = self.db().execute(
             "UPDATE gcloud_profiles SET unique_id = ?6, phase = phase + 1
              WHERE generator_id = ?1 AND account_subject = ?2 AND project_id = ?3
-                 AND permissions = ?4 AND account_id = ?5 AND phase = ?7 AND superseded = 0
+                 AND permissions = ?4 AND bucket = ?8 AND account_id = ?5 AND phase = ?7 AND superseded = 0
                  AND deletion_state = 0
                  AND ((?7 = 0 AND unique_id IS NULL) OR unique_id = ?6)",
-            params![key.generator_id, key.account_subject, key.access.project_id, permissions, account_id, unique_id, prior],
+            params![key.generator_id, key.account_subject, key.access.project_id, permissions, account_id, unique_id, prior, key.bucket()],
         )?;
         if changed != 1 {
             return Err(profile_changed());
@@ -1281,6 +1296,25 @@ fn migrate(conn: &Connection) -> Result<()> {
                 "CREATE INDEX leases_gcloud_uid ON leases (({GCLOUD_LEASE_UID}))
                  WHERE source_kind = 'generator';",
             ))?;
+        }
+        tx.commit()?;
+    }
+    // A bucket-scoped profile is a different exact tuple from the same claims on
+    // the project ('' is no bucket), so it joins the uniqueness constraint.
+    let has_bucket = |db: &Connection| -> rusqlite::Result<bool> {
+        db.prepare("SELECT 1 FROM pragma_table_info('gcloud_profiles') WHERE name = 'bucket'")?
+            .exists([])
+    };
+    if !has_bucket(conn)? {
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if !has_bucket(&tx)? {
+            tx.execute_batch(
+                "ALTER TABLE gcloud_profiles ADD COLUMN bucket TEXT NOT NULL DEFAULT '';
+                 DROP INDEX gcloud_profiles_current;
+                 CREATE UNIQUE INDEX gcloud_profiles_current
+                     ON gcloud_profiles(generator_id, account_subject, project_id, permissions, bucket)
+                     WHERE superseded = 0 AND deletion_state != 2;",
+            )?;
         }
         tx.commit()?;
     }

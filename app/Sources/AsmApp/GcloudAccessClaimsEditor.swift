@@ -30,6 +30,15 @@ struct GcloudAccessClaimsEditor: View {
                     SectionLabel("Requested project")
                 }
             }
+            if let bucket = request.bucket {
+                LabeledContent {
+                    Text(verbatim: "gs://\(bucket)").textSelection(.enabled)
+                } label: {
+                    SectionLabel("Bucket")
+                }
+                Text("Cloud Storage roles are granted on this bucket only, not on the project.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if allowed.isEmpty {
                 SectionLabel("Requested permissions").accessibilityAddTraits(.isHeader)
                 ForEach(request.permissions, id: \.self) { permission in
@@ -123,7 +132,9 @@ private struct GcloudPermissionLevels: Hashable {
         self.permissions = permissions
         var options = available.map { Option([$0]) }
         // Storage's read and create claims are independent; offer both only if both are allowed.
-        if available.count > 1 { options.append(Option(available)) }
+        // storage=write already includes them, so it is never combined with another claim.
+        let combinable = available.filter { $0 != .storageWrite }
+        if combinable.count > 1 { options.append(Option(combinable)) }
         self.options = options
     }
 

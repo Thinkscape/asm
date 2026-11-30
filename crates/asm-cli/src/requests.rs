@@ -7,15 +7,15 @@ use crate::state::{self, HostState};
 use asm_proto::error::ErrorCode;
 use asm_proto::generators::{
     GCLOUD_TOKEN_NAME, GITHUB_TOKEN_ALIAS, GITHUB_TOKEN_NAME, GcloudAccessGrant, GcloudAccessRequest,
-    GcloudPermission, GcloudScopeRequest, GenerationGrant, GenerationRequest, GenerationSelection,
-    GithubPermission, GithubScopeRequest, SourceKind,
+    GcloudClaimBinding, GcloudPermission, GcloudScopeRequest, GenerationGrant, GenerationRequest,
+    GenerationSelection, GithubPermission, GithubScopeRequest, SourceKind,
 };
 use asm_proto::names::{canonical_generated_output, generated_output};
 use asm_proto::rules::LoginTarget;
 use asm_proto::wire::{
     BrowserLoginMode, BrowserLoginRequest, CAPABILITY_ADD_DESTINATION_V1, CAPABILITY_BROWSER_LOGIN_V2,
-    CAPABILITY_GCLOUD_ACCESS_V1, CAPABILITY_GITHUB_EXPLICIT_SCOPE_V1, GetResult, LeaseInfo, LeaseMode,
-    LeaseStatus, LeasesResponse, LoginScope, MAX_POLL_WAIT_SECS, RequestBody, RequestResult,
+    CAPABILITY_GCLOUD_ACCESS_V1, CAPABILITY_GCLOUD_ACCESS_V2, CAPABILITY_GITHUB_EXPLICIT_SCOPE_V1, GetResult,
+    LeaseInfo, LeaseMode, LeaseStatus, LeasesResponse, LoginScope, MAX_POLL_WAIT_SECS, RequestBody, RequestResult,
     RequestState, RequestStatus, RequestedMode, SecretEntry, SecretsResponse, WriteResult,
 };
 use serde::Serialize;
@@ -75,6 +75,32 @@ impl Session {
     }
 }
 
+/// `asm list --json`: the manager's catalog plus, when it offers a Google Cloud
+/// connection, the claims this CLI can request with `--project`.
+#[derive(Serialize)]
+struct JsonList<'a> {
+    #[serde(flatten)]
+    catalog: &'a SecretsResponse,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    gcloud_claims: Vec<JsonGcloudClaim>,
+}
+
+#[derive(Serialize)]
+struct JsonGcloudClaim {
+    claim: &'static str,
+    role: &'static str,
+    /// Where the role is bound: `project`, `project_or_bucket` or `bucket` (requires `--bucket`).
+    binding: GcloudClaimBinding,
+    oauth_scope: &'static str,
+    description: &'static str,
+}
+
+fn gcloud_claims() -> Vec<JsonGcloudClaim> {
+    GcloudPermission::ALL.into_iter().map(|p| JsonGcloudClaim {
+        claim: p.claim(), role: p.role(), binding: p.binding(), oauth_scope: p.scope(), description: p.description(),
+    }).collect()
+}
+
 pub fn list(json: bool) -> Result<(), CliError> {
     let s = Session::open()?;
     s.warn_secrets();
@@ -83,7 +109,9 @@ pub fn list(json: bool) -> Result<(), CliError> {
     let mut out = std::io::stdout().lock();
     if json {
         // Project through the public schema instead of echoing legacy status fields.
-        let _ = serde_json::to_writer(&mut out, &catalog);
+        let google = catalog.secrets.iter().any(|secret| generated_output(secret) == Some(GCLOUD_TOKEN_NAME));
+        let list = JsonList { catalog: &catalog, gcloud_claims: if google { gcloud_claims() } else { Vec::new() } };
+        let _ = serde_json::to_writer(&mut out, &list);
         let _ = out.write_all(b"\n");
     } else {
         let mut printed = HashSet::new();
@@ -96,6 +124,24 @@ pub fn list(json: bool) -> Result<(), CliError> {
         }
     }
     Ok(())
+}
+
+/// The Google claim vocabulary for `asm get --help` and `asm exec --help`.
+pub(crate) fn gcloud_claims_help() -> String {
+    let mut text = String::from("Google Cloud claims (--project ID --permissions CLAIM[,CLAIM...]):\n");
+    for p in GcloudPermission::ALL {
+        let binding = match p.binding() {
+            GcloudClaimBinding::Project => "project",
+            GcloudClaimBinding::ProjectOrBucket => "project or --bucket",
+            GcloudClaimBinding::Bucket => "--bucket only",
+        };
+        text.push_str(&format!("  {:<24}{:<31}{:<21}{}\n", p.claim(), p.role(), binding, p.description()));
+    }
+    text.push_str(concat!(
+        "With --bucket NAME, the storage claims' roles are granted on that bucket in the project only.\n",
+        "Other Google Cloud access is not available through ASM.",
+    ));
+    text
 }
 
 /// Parse `--hosts a,b` values (already split on commas) into normalised patterns.
@@ -436,9 +482,13 @@ pub(crate) struct GenerationArgs {
     /// A compatible manager can let the operator select a different project on fresh approval.
     #[arg(long, value_name = "ID", requires = "permissions", conflicts_with_all = ["repositories", "gcloud_scopes"])]
     project: Option<String>,
+    /// Cloud Storage bucket in --project (NAME or gs://NAME) that receives the storage claims'
+    /// roles instead of the whole project. Required by storage=write.
+    #[arg(long, value_name = "NAME", requires = "project")]
+    bucket: Option<String>,
     /// GitHub KEY=LEVEL with --repositories, or Google claims (e.g. storage=read) with --project.
-    /// Repeat or separate with commas. GitHub defaults to metadata=read; Google claims are required.
-    /// A compatible manager can let the operator approve a different set of claims.
+    /// Repeat or separate with commas. GitHub defaults to metadata=read; Google claims are required
+    /// and listed below. A compatible manager can let the operator approve a different set of claims.
     #[arg(long, value_name = "CLAIM", value_delimiter = ',')]
     permissions: Vec<String>,
 }
@@ -458,12 +508,11 @@ pub(crate) struct GenerationSelectors {
 
 impl GenerationSelectors {
     pub(crate) fn capability(&self) -> Option<&'static str> {
-        if matches!(&self.google, Some(GenerationRequest::GcloudAccess(_))) {
-            Some(CAPABILITY_GCLOUD_ACCESS_V1)
-        } else if self.github.is_some() {
-            Some(CAPABILITY_GITHUB_EXPLICIT_SCOPE_V1)
-        } else {
-            None
+        match &self.google {
+            Some(GenerationRequest::GcloudAccess(access)) if access.needs_access_v2() => Some(CAPABILITY_GCLOUD_ACCESS_V2),
+            Some(GenerationRequest::GcloudAccess(_)) => Some(CAPABILITY_GCLOUD_ACCESS_V1),
+            _ if self.github.is_some() => Some(CAPABILITY_GITHUB_EXPLICIT_SCOPE_V1),
+            _ => None,
         }
     }
 }
@@ -474,12 +523,14 @@ impl GenerationArgs {
             let mut permissions = Vec::with_capacity(self.permissions.len());
             for claim in &self.permissions {
                 let permission = GcloudPermission::from_claim(claim)
-                    .ok_or_else(|| CliError::invalid(
-                        "unknown Google Cloud permission claim; use storage=read, storage=create, compute=read, run=read, logs=read or bigquery=metadata-read"
-                    ))?;
+                    .ok_or_else(|| CliError::invalid(GcloudPermission::unknown_claim_message(claim)))?;
                 permissions.push(permission);
             }
-            let mut access = GcloudAccessRequest { project_id, permissions };
+            // Accept the gs:// form tools print; the name itself is validated with the claims.
+            let bucket = self.bucket.map(|bucket| {
+                bucket.strip_prefix("gs://").map_or(bucket.as_str(), |name| name.trim_end_matches('/')).to_owned()
+            });
+            let mut access = GcloudAccessRequest { project_id, permissions, bucket };
             access.canonicalize()?;
             return Ok(GenerationSelectors { github: None, google: Some(GenerationRequest::GcloudAccess(access)) });
         }
@@ -566,13 +617,13 @@ pub struct GetArgs {
     /// Saved HTTPS origin used to rank logins for --login-url; does not change the POST scope.
     #[arg(long, value_name = "HTTPS_ORIGIN", requires = "login_url")]
     pub site: Option<String>,
-    /// Why you need access (instead of the REASON argument).
+    /// Why you need access (instead of the REASON argument); at most 250 characters.
     #[arg(long = "reason", value_name = "TEXT", conflicts_with = "reason")]
     pub reason_flag: Option<String>,
     /// [DEST=]SOURCE[::FIELD].
     #[arg(required_unless_present = "login_url")]
     pub name: Option<String>,
-    /// Why you need access.
+    /// Why you need access, shown to the operator; at most 250 characters.
     #[arg(required_unless_present_any = ["login_url", "reason_flag"])]
     pub reason: Option<String>,
 }
@@ -1228,6 +1279,56 @@ mod tests {
         for invalid in ["storage=write", "roles/owner", CLOUD_SCOPE, "Storage=read", "", " storage=read"] {
             let parsed = parse_get(&["--project", "demo-project", "--permissions", invalid]);
             assert!(parsed.map_or(true, |get| get.generation_args.into_selectors(get.gcloud_scopes).is_err()), "{invalid:?}");
+        }
+    }
+
+    fn google_selector(options: &[&str]) -> Result<GenerationSelectors, CliError> {
+        let get = parse_get(&[&["--project", "demo-project"], options].concat()).unwrap();
+        get.generation_args.into_selectors(get.gcloud_scopes)
+    }
+
+    #[test]
+    fn state_repair_claims_are_bucket_scoped_and_need_a_v2_manager() {
+        let selectors = google_selector(&["--bucket", "gs://demo-state/", "--permissions", "monitoring=read,storage=write"]).unwrap();
+        assert_eq!(selectors.capability(), Some(CAPABILITY_GCLOUD_ACCESS_V2));
+        assert_eq!(serde_json::to_value(selectors.google.unwrap()).unwrap(), serde_json::json!({
+            "provider":"gcloud_access","scope":{
+                "project_id":"demo-project","permissions":["storage=write","monitoring=read"],"bucket":"demo-state"
+            }
+        }));
+        let read = google_selector(&["--bucket", "demo-state", "--permissions", "storage=read"]).unwrap();
+        assert_eq!(read.capability(), Some(CAPABILITY_GCLOUD_ACCESS_V2));
+        assert_eq!(google_selector(&["--permissions", "storage=read"]).unwrap().capability(), Some(CAPABILITY_GCLOUD_ACCESS_V1));
+        assert_eq!(google_selector(&["--permissions", "monitoring=read"]).unwrap().capability(), Some(CAPABILITY_GCLOUD_ACCESS_V2));
+
+        for (options, message) in [
+            (vec!["--permissions", "storage=write"], "storage=write can overwrite and delete objects, so ASM grants it on one bucket only: add --bucket NAME"),
+            (vec!["--bucket", "demo-state", "--permissions", "logs=read"], "a bucket applies only to storage claims"),
+            (vec!["--bucket", "demo-state", "--permissions", "storage=read,storage=write"], "storage=write already includes storage=read"),
+            (vec!["--bucket", "gs://demo-state/state.json", "--permissions", "storage=write"], "not a gs:// URL or object path"),
+            (vec!["--permissions", "monitoring=write"], "the closest claims are monitoring=read (roles/monitoring.viewer)"),
+            (vec!["--permissions", "roles/storage.objectUser"], "not a Google Cloud permission claim; use storage=write"),
+        ] {
+            let error = google_selector(&options).err().unwrap();
+            assert!(error.message.contains(message), "{options:?}: {}", error.message);
+        }
+        let error = parse_get(&["--bucket", "demo-state", "--permissions", "storage=write"]).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn get_and_exec_help_list_every_google_claim_its_role_and_the_reason_limit() {
+        use clap::CommandFactory;
+        for command in ["get", "exec"] {
+            let mut cli = crate::Cli::command();
+            let help = cli.find_subcommand_mut(command).unwrap().render_long_help().to_string();
+            for permission in GcloudPermission::ALL {
+                assert!(help.lines().any(|line| line.contains(permission.claim()) && line.contains(permission.role())),
+                    "{command} --help lacks {}", permission.claim());
+            }
+            assert!(help.contains("storage=write           roles/storage.objectUser       --bucket only"), "{help}");
+            assert!(help.contains("--bucket <NAME>"));
+            assert!(help.contains("at most 250 characters"));
         }
     }
 

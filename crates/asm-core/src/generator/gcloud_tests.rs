@@ -408,6 +408,7 @@ fn managed_connection_mints_only_the_profile_id_and_derived_scopes() {
     let access = GcloudAccessRequest {
         project_id: "managed-project".into(),
         permissions: vec![GcloudPermission::StorageRead, GcloudPermission::ComputeRead],
+        bucket: None,
     };
 
     // Neither catalog metadata, exact requested claims alone, nor a legacy

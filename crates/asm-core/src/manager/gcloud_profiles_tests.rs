@@ -155,7 +155,7 @@ impl Fixture {
 
     fn key(&self) -> GcloudProfileKey {
         GcloudProfileKey { generator_id: self.generator.clone(), account_subject: SUBJECT.into(),
-            access: GcloudAccessRequest { project_id: PROJECT.into(), permissions: vec![StorageRead] } }
+            access: GcloudAccessRequest { project_id: PROJECT.into(), permissions: vec![StorageRead], bucket: None } }
     }
 
     fn request(&self) -> String {

@@ -42,9 +42,12 @@ reinstalling and fixing failures are covered in `SETUP.md` next to this file.
    mean `metadata=read`; request additional levels with `--permissions key=level[,key=level]`.
    Request multiple repos with a comma-separated list only when one installation covers them.
    Otherwise split the work into separate commands. The repo selects the installation;
-   qualify the token name only when you need a particular app.
+   qualify the token name only when you need a particular app. Pushing commits that change
+   `.github/workflows/` needs `workflows=write` besides `contents=write`; GitHub refuses
+   the push without it.
    For Google Cloud connections, pass `--project PROJECT_ID` and `--permissions CLAIM[,CLAIM...]`
-   to `get` or `exec`. Use `CLOUDSDK_AUTH_ACCESS_TOKEN`, or qualify it as
+   to `get` or `exec` (claims and `--bucket`: [Google Cloud](#google-cloud) below). Use
+   `CLOUDSDK_AUTH_ACCESS_TOKEN`, or qualify it as
    `gcloud-dev/CLOUDSDK_AUTH_ACCESS_TOKEN` to select a particular connection. Example:
    `asm exec --project my-staging-project --permissions compute=read CLOUDSDK_AUTH_ACCESS_TOKEN -- gcloud compute instances list --project=my-staging-project`.
    Do not bind a bearer token to `GOOGLE_APPLICATION_CREDENTIALS` (it expects a file).
@@ -59,7 +62,7 @@ reinstalling and fixing failures are covered in `SETUP.md` next to this file.
    requires approval on every invocation.
 
 GitHub and Google generators deliver **raw tokens only**. Omit `--sentinel` and `--hosts` for generated tokens. Static secrets default to **sentinel**; `--sentinel` forbids raw disclosure. For a command that needs both kinds, `--hosts` applies only to the static fields.
-Give a specific `--reason` when the executable name alone does not explain the task.
+Give a specific `--reason` (at most 250 characters) when the executable name alone does not explain the task.
 
 For substituted fields, exec configures the proxy and public CA files automatically.
 Plain-only selections, such as a login username, need neither destination hosts nor proxy
@@ -139,6 +142,43 @@ same app and approved grant without another approval, not a 12-hour token.
 Exec's `--wait` is one acquisition deadline across requests and launch-time lease checks.
 Discovery, proxy/CA preparation and child runtime are outside that budget. A failed
 acquisition starts no child; approvals already granted remain.
+
+## Google Cloud
+
+Request one project and only the claims the task needs. `asm exec --help` and
+`asm list --json` (`gcloud_claims`) list them with their roles:
+
+| Claim | Role | Granted on |
+|---|---|---|
+| `storage=read` | `roles/storage.objectViewer`: read and list objects | project, or `--bucket` |
+| `storage=create` | `roles/storage.objectCreator`: create, never overwrite or delete | project, or `--bucket` |
+| `storage=write` | `roles/storage.objectUser`: create, overwrite and delete objects | `--bucket` only |
+| `compute=read` | `roles/compute.viewer` | project |
+| `run=read` | `roles/run.viewer` | project |
+| `logs=read` | `roles/logging.viewer` (includes Admin Activity audit logs) | project |
+| `monitoring=read` | `roles/monitoring.viewer`: dashboards, alert policies, metrics | project |
+| `bigquery=metadata-read` | `roles/bigquery.metadataViewer` | project |
+
+`--bucket NAME` (or `gs://NAME`) grants every storage claim of the request on that one
+bucket in the project instead of the whole project. `storage=write` requires it and
+already includes `storage=read` and `storage=create`. No claim grants IAM, admin rights or
+writes outside Cloud Storage objects. When an error says access "is not available through
+ASM", ASM cannot grant it: tell the user what you need and why. Never fall back to
+`gcloud auth login`, personal application-default credentials or another account's keys.
+
+Pulumi and Terraform read the token from `GOOGLE_OAUTH_ACCESS_TOKEN`, for the Google
+provider and for a `gs://` state backend alike. To repair Pulumi state in a GCS backend
+(`pulumi refresh` after drift), request `storage=write` on the state bucket plus read
+access to the resources being refreshed:
+
+```bash
+asm exec --project my-staging-project --bucket my-staging-pulumi-state \
+  --permissions storage=write,monitoring=read --reason "Refresh drifted dashboard state" \
+  'GOOGLE_OAUTH_ACCESS_TOKEN=CLOUDSDK_AUTH_ACCESS_TOKEN' -- pulumi refresh --stack staging --target URN
+```
+
+Pulumi's backend prefers `GOOGLE_CREDENTIALS` when it is set; then start the command
+with `-- env -u GOOGLE_CREDENTIALS pulumi …`.
 
 ## GitHub CLI (`asm gh`)
 
