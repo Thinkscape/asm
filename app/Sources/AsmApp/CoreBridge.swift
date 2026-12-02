@@ -552,9 +552,9 @@ private extension PendingItem {
             ))
         case let .update(name, vaultId, vaultName, field, oldValue, newValue):
             .update(name: name, vaultID: vaultId, vaultName: vaultName, field: field, oldValue: oldValue, newValue: newValue)
-        case let .add(name, value, targets, suggestedVault, suggestedCollection, hiddenMatches, hiddenCheckErrors):
+        case let .add(name, value, login, targets, suggestedVault, suggestedCollection, hiddenMatches, hiddenCheckErrors):
             .add(AddDetail(
-                name: name, value: value,
+                name: name, value: value, login: login,
                 targets: targets.map { t in
                     AddTargetItem(
                         vaultID: t.vaultId, vaultName: t.vaultName, kind: VaultKind(t.kind),

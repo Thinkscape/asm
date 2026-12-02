@@ -15,7 +15,7 @@ use asm_proto::rules::{
 };
 use asm_proto::time::fmt_unix;
 use asm_proto::wire::{
-    BrowserLoginMode, BrowserLoginRequest, GetResult, HostInfo, LeaseMode, LoginScope, RequestBody, RequestKind,
+    AddItemType, BrowserLoginMode, BrowserLoginRequest, GetResult, HostInfo, LeaseMode, LoginScope, RequestBody, RequestKind,
     RequestResult, RequestState, RequestStatus, ResultFile, SecretKind, WriteResult,
 };
 use serde::{Deserialize, Serialize};
@@ -212,6 +212,8 @@ pub(crate) struct UpdateDetail {
 pub(crate) struct AddDetail {
     pub name: String,
     pub value: String,
+    #[serde(default)]
+    pub item_type: AddItemType,
     /// The agent's suggested destination (names, unvalidated); the operator decides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
@@ -498,11 +500,11 @@ fn is_env_key(name: &str) -> bool {
         && c.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
 }
 
-fn accepts_add(vault: &VaultEntry, name: &str) -> bool {
+fn accepts_add(vault: &VaultEntry, name: &str, item_type: AddItemType) -> bool {
     vault.provider.status() == VaultStatus::Ready && match &vault.config {
         VaultConfig::Bitwarden(config) => config.personal || !config.collections.is_empty(),
-        VaultConfig::EnvFile { .. } => is_env_key(name),
-        VaultConfig::Keychain => true,
+        VaultConfig::EnvFile { .. } => item_type == AddItemType::Note && is_env_key(name),
+        VaultConfig::Keychain => item_type == AddItemType::Note,
     }
 }
 
@@ -872,8 +874,8 @@ impl Core {
             RequestBody::Update {
                 name, field, value, ..
             } => self.create_update(host, &agent, address, &name, field, value),
-            RequestBody::Add { name, value, vault, collection, .. } => {
-                self.create_add(host, &agent, address, name, value, vault, collection)
+            RequestBody::Add { name, value, item_type, vault, collection, .. } => {
+                self.create_add(host, &agent, address, name, value, item_type, vault, collection)
             }
             RequestBody::Login { .. } => Err(CoreError::invalid(LEGACY_LOGIN)),
             RequestBody::BrowserLogin(login) => self.create_login(host, &agent, address, login),
@@ -1306,8 +1308,8 @@ impl Core {
     }
 
     /// Current writable destinations, for the manager's approval view only.
-    fn add_targets(&self, name: &str) -> Vec<ffi::AddTarget> {
-        self.registry.all().into_iter().filter(|v| accepts_add(v, name)).map(|v| {
+    fn add_targets(&self, name: &str, item_type: AddItemType) -> Vec<ffi::AddTarget> {
+        self.registry.all().into_iter().filter(|v| accepts_add(v, name, item_type)).map(|v| {
             let (kind, collections, personal_allowed) = match &v.config {
                 VaultConfig::Bitwarden(b) => {
                     let known = v.provider.collections().unwrap_or_default();
@@ -1335,6 +1337,7 @@ impl Core {
         address: &str,
         name: String,
         value: String,
+        item_type: AddItemType,
         vault: Option<String>,
         collection: Option<String>,
     ) -> Result<RequestState> {
@@ -1350,7 +1353,7 @@ impl Core {
         // operator sees which destinations, if any, can receive the value.
         let hash = hash_hex(&value);
         let same = |q: &Pending| matches!(&q.detail, Detail::Add(a) if a.name == name
-            && hash_hex(&a.value) == hash && a.vault == vault && a.collection == collection);
+            && a.item_type == item_type && hash_hex(&a.value) == hash && a.vault == vault && a.collection == collection);
         {
             let b = lock(&self.book);
             if let Some(q) = b.pending.iter().find(|q| q.host_id.as_deref() == Some(&host.id) && same(q)) {
@@ -1358,7 +1361,7 @@ impl Core {
             }
         }
         let (hidden_matches, hidden_check_errors) = self.hidden_items_named(&name);
-        let detail = AddDetail { name: name.clone(), value, vault: vault.clone(), collection: collection.clone(),
+        let detail = AddDetail { name: name.clone(), value, item_type, vault: vault.clone(), collection: collection.clone(),
             hidden_matches, hidden_check_errors };
         let p = self.new_pending(host, agent, address, Detail::Add(detail));
         self.push_pending(p, same)
@@ -2265,7 +2268,7 @@ impl Core {
         // not both pass the name check. Everything below is checked after the wait.
         let writes = lock(&self.vault_writes);
         self.recheck_write_claim(p)?;
-        let entry = self.registry.get(vault_id).filter(|v| accepts_add(v, &a.name))
+        let entry = self.registry.get(vault_id).filter(|v| accepts_add(v, &a.name, a.item_type))
             .ok_or_else(|| Fail::Keep(CoreError::invalid("choose an available vault")))?;
         let collection_id = match &entry.config {
             VaultConfig::Bitwarden(config) => match collection_id {
@@ -2291,7 +2294,7 @@ impl Core {
         }
         entry
             .provider
-            .add(&a.name, &a.value, &AddTarget { collection_id: collection_id.clone() })
+            .add(&a.name, &a.value, &AddTarget { collection_id: collection_id.clone(), item_type: a.item_type })
             .map_err(|e| Fail::Deny(format!("vault unavailable: {}", e.message)))?;
         let result = self.add_receipt(vault_id, &entry.name, &a.name, collection_id.as_deref());
         drop(writes);
@@ -2505,7 +2508,8 @@ fn pending_to_ffi(core: &Core, p: Pending, default_duration: Option<u64>) -> ffi
             new_value: u.new_value,
         },
         Detail::Add(a) => ffi::RequestDetail::Add {
-            targets: core.add_targets(&a.name),
+            targets: core.add_targets(&a.name, a.item_type),
+            login: a.item_type == AddItemType::Login,
             name: a.name,
             value: a.value,
             suggested_vault: a.vault,
@@ -2605,7 +2609,8 @@ mod tests {
 
     fn request_add(core: &Core, host: &HostRecord, name: &str, value: &str) -> RequestState {
         core.create_request(host, "127.0.0.1", RequestBody::Add {
-            name: name.into(), value: value.into(), agent: String::new(), vault: None, collection: None,
+            name: name.into(), value: value.into(), agent: String::new(), item_type: AddItemType::Note,
+            vault: None, collection: None,
         }).unwrap()
     }
 

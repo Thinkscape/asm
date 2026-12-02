@@ -325,7 +325,7 @@ fn requests_handler(outcome: &'static str) -> Arc<Handler> {
         ),
         ("GET", "/v1/leases") => (200, json!({"leases":[]})),
         ("GET", "/v1/health") => (200, json!({"name":"asm-manager","version":"0.1.0",
-            "capabilities": if outcome == "approve-add" { vec!["add_destination_v1"] } else { vec![] }})),
+            "capabilities": if outcome == "approve-add" { vec!["add_destination_v1", "add_item_type_v1"] } else { vec![] }})),
         // Two items named DB_PASS in one vault; this host leased the first one earlier.
         ("GET", "/v1/secrets") if outcome.starts_with("dup-") => (
             200,
@@ -573,18 +573,20 @@ fn update_and_add() {
     assert_eq!(out.status.code(), Some(2));
     let out = asm(&e, &["add", "NEW"], "");
     assert_eq!(out.status.code(), Some(2), "empty value is invalid");
-    // A manager without destination hints never receives one.
+    // An older manager must not silently create the wrong item type.
     let posts = |f: &Fake| f.log.lock().unwrap().iter().filter(|(m, p, _)| m == "POST" && p == "/v1/requests").count();
     let before = posts(&f);
-    let out = asm(&e, &["add", "--vault", "work", "NEW"], "v");
-    assert_ne!(out.status.code(), Some(0));
-    assert!(text(&out.stderr).contains("add_destination_v1"), "{}", text(&out.stderr));
-    assert_eq!(posts(&f), before);
+    for args in [&["add", "NEW"][..], &["add", "--type", "login", "NEW"], &["add", "--vault", "work", "NEW"]] {
+        let out = asm(&e, args, "v");
+        assert_ne!(out.status.code(), Some(0));
+        assert!(text(&out.stderr).contains("add_item_type_v1"), "{}", text(&out.stderr));
+        assert_eq!(posts(&f), before);
+    }
     let out = asm(&e, &["add", "--collection", "Infra", "NEW"], "v");
     assert_eq!(out.status.code(), Some(2), "a collection needs its vault");
-    let out = asm(&e, &["add", "NEW"], "v");
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(text(&out.stdout), "added work/GitHub to work; run asm get to use it\n");
+    let out = asm(&e, &["add", "--type", "other", "NEW"], "v");
+    assert_eq!(out.status.code(), Some(2), "unknown item type is invalid");
+    assert_eq!(posts(&f), before);
 }
 
 #[test]

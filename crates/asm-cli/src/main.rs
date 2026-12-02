@@ -23,6 +23,14 @@ mod tls;
 
 use clap::{Parser, Subcommand};
 
+#[derive(Clone, clap::ValueEnum)]
+enum AddItemType {
+    /// Store the value in a Secure Note on Bitwarden, or as a generic secret elsewhere.
+    Note,
+    /// Store the value as the password of a Bitwarden Login.
+    Login,
+}
+
 #[derive(Parser)]
 #[command(
     name = "asm",
@@ -76,6 +84,9 @@ enum Command {
     /// Add a new secret; the value is read from stdin. The operator picks where it is
     /// stored; --vault and --collection only suggest a destination.
     Add {
+        /// Item type; login requires a Bitwarden vault.
+        #[arg(long = "type", value_enum, default_value = "note")]
+        item_type: AddItemType,
         /// Stop waiting for the operator after this many seconds (exit 4 while still
         /// pending). Default: until the request expires on the manager (typically 10 min).
         #[arg(long)]
@@ -167,7 +178,14 @@ fn main() {
         }
         Command::Exec(args) => exec::run(args),
         Command::Update { field, wait, name } => requests::update(field, wait, name),
-        Command::Add { wait, vault, collection, name } => requests::add(wait, vault, collection, name),
+        Command::Add { wait, vault, collection, item_type, name } => requests::add(
+            wait, vault, collection,
+            match item_type {
+                AddItemType::Note => asm_proto::wire::AddItemType::Note,
+                AddItemType::Login => asm_proto::wire::AddItemType::Login,
+            },
+            name,
+        ),
         Command::ProxyInfo { json } => proxy::proxy_info(json),
         Command::ProxyEnv { shell, unset } => proxy::proxy_env(shell, unset),
         Command::Doctor { probe_url } => proxy::doctor(&probe_url),

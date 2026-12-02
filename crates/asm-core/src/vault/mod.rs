@@ -54,11 +54,12 @@ pub enum VaultStatus {
     Error(String),
 }
 
-/// Where `add` puts a new secret. `collection_id` is only meaningful for Bitwarden
-/// (`None` = personal vault).
+/// Where and how `add` stores a new secret. The collection and item type apply to
+/// Bitwarden (`None` = personal vault); other vaults accept only the default `Note`.
 #[derive(Debug, Clone, Default)]
 pub struct AddTarget {
     pub collection_id: Option<String>,
+    pub item_type: asm_proto::wire::AddItemType,
 }
 
 pub trait VaultProvider: Send + Sync {

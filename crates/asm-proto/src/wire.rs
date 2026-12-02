@@ -37,6 +37,8 @@ pub const CAPABILITY_BROWSER_LOGIN_V2: &str = "browser_login_v2";
 pub const CAPABILITY_SSH_LEASES_V2: &str = "ssh_leases_v2";
 /// `asm add --vault/--collection`: a suggested destination the operator can preselect.
 pub const CAPABILITY_ADD_DESTINATION_V1: &str = "add_destination_v1";
+/// Bitwarden Secure Note by default and explicit Login creation.
+pub const CAPABILITY_ADD_ITEM_TYPE_V1: &str = "add_item_type_v1";
 /// Longest suggested vault or collection name in an `add` request.
 pub const MAX_DESTINATION_HINT_CHARS: usize = 128;
 /// Lease duration choices: label and seconds (`None` = unlimited).
@@ -54,6 +56,14 @@ pub const LEASE_DURATIONS: &[(&str, Option<u64>)] = &[
 ];
 /// Default lease duration in seconds (1 hour).
 pub const DEFAULT_LEASE_SECS: u64 = 3600;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AddItemType {
+    #[default]
+    Note,
+    Login,
+}
 
 /// `GET /health` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -431,6 +441,8 @@ pub enum RequestBody {
         value: String,
         #[serde(default)]
         agent: String,
+        #[serde(default)]
+        item_type: AddItemType,
         /// Suggested destination vault (by name); the operator decides. Needs
         /// [`CAPABILITY_ADD_DESTINATION_V1`].
         #[serde(default, skip_serializing_if = "Option::is_none")]

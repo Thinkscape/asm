@@ -119,9 +119,13 @@ impl AutoApprover {
                     vault_id: vault_id.clone(),
                     collection_id: None,
                 },
-                RequestDetail::Add { targets, .. } => {
-                    let Some(target) = targets.first() else { continue };
-                    Decision::ApproveWrite { vault_id: target.vault_id.clone(), collection_id: None }
+                RequestDetail::Add { targets, suggested_vault, suggested_collection, .. } => {
+                    let Some(target) = targets.iter().find(|t| suggested_vault.as_ref() == Some(&t.vault_name))
+                        .or_else(|| targets.first()) else { continue };
+                    let collection_id = target.collections.iter()
+                        .find(|c| suggested_collection.as_ref() == Some(&c.name))
+                        .map(|c| c.id.clone());
+                    Decision::ApproveWrite { vault_id: target.vault_id.clone(), collection_id }
                 }
                 RequestDetail::Login { .. } => Decision::Deny { reason: "e2e does not sign in".into() },
                 RequestDetail::Ssh { targets, access, grants, user, max_duration_secs, .. } => Decision::ApproveSsh {
@@ -274,6 +278,87 @@ impl Env {
             stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
         }
     }
+}
+
+#[test]
+fn bitwarden_add_creates_discoverable_notes_and_explicit_logins() {
+    use asm_core::vault::{BitwardenConfig, BitwardenSecrets, VaultProvider, bitwarden::BitwardenVault, registry::VaultEntry};
+    use asm_proto::wire::{SecretKind, SecretsResponse};
+    use std::os::unix::fs::PermissionsExt;
+
+    // Unix socket paths must fit in 103 bytes. No real vault, Keychain, or proxy.
+    let tmp = tempfile::Builder::new().prefix("asm-add").tempdir_in("/tmp").unwrap();
+    let data = tmp.path().join("data");
+    let values = tmp.path().join("values");
+    let dirs = asm_core::paths::DataDirs::create(&data, Some(&values)).unwrap();
+    let ca = rcgen::generate_simple_self_signed(vec!["fixture.invalid".into()]).unwrap();
+    std::fs::write(dirs.proxy.join("ca.crt"), ca.cert.pem()).unwrap();
+    std::fs::write(dirs.proxy.join("ca.key"), ca.signing_key.serialize_pem()).unwrap();
+    let bw = tmp.path().join("fake-bw");
+    std::fs::write(&bw, include_bytes!("fixtures/fake-bw.pl")).unwrap();
+    std::fs::set_permissions(&bw, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let approver = Arc::new(AutoApprover {
+        manager: OnceLock::new(), approvals: AtomicUsize::new(0), busy: Mutex::new(()),
+    });
+    let m = Manager::start_with(
+        data, tmp.path().join("bin"), Arc::new(Observer(approver.clone())),
+        StartOptions {
+            resume_key: Some([17; 32]),
+            values_root: Some(values),
+            settings: vec![(keys::API_BIND.into(), json!("127.0.0.1")), (keys::API_PORT.into(), json!(0))],
+        },
+    ).unwrap();
+    approver.manager.set(m.clone()).ok().unwrap();
+    let api = m.general_settings().listening_on;
+    let cfg = BitwardenConfig {
+        server_url: "https://vault.example.invalid".into(),
+        email: "me@example.invalid".into(),
+        client_id: "user.x".into(),
+        collections: vec!["c-1".into()],
+        personal: true,
+        bw_path: Some(bw.to_string_lossy().into_owned()),
+        collection_names: Default::default(),
+        share_collection_names: true,
+    };
+    let provider = Arc::new(BitwardenVault::start(
+        &m.core().dirs, "bw", cfg.clone(), BitwardenSecrets { client_secret: "fixture".into() },
+    ).unwrap());
+    provider.unlock("correct horse").unwrap();
+    m.core().registry.insert(VaultEntry {
+        id: "bw".into(), name: "work".into(),
+        config: asm_core::vault::VaultConfig::Bitwarden(cfg), provider: provider.clone(),
+    });
+    let env = Env { cli: build_cli(), config: tmp.path().join("config"), secrets: tmp.path().join("secrets") };
+    let code = m.create_pairing_code("add".into(), Some(60), Some(1), vec![]).unwrap();
+    let out = env.run(&["pair", &api, &code.code], None);
+    assert_eq!(out.code, 0, "pair: {}", out.stderr);
+
+    let out = env.run(&["add", "--wait", "5", "STREAM_KEY"], Some("note line 1\nnote line 2 \n"));
+    assert_eq!(out.code, 0, "add note: {}", out.stderr);
+    assert_eq!(out.stdout, "added STREAM_KEY to work; request it as 'work/STREAM_KEY'\n");
+    let out = env.run(&["add", "--wait", "5", "--type", "login", "--vault", "work",
+        "--collection", "Team", "DEMO_LOGIN"], Some("fixture password\n"));
+    assert_eq!(out.code, 0, "add login: {}", out.stderr);
+    assert_eq!(out.stdout, "added DEMO_LOGIN to work (collection Team); request it as 'work/DEMO_LOGIN'\n");
+
+    let out = env.run(&["list"], None);
+    assert_eq!(out.code, 0, "list: {}", out.stderr);
+    assert!(out.stdout.lines().any(|line| line == "STREAM_KEY"));
+    let out = env.run(&["list", "--json"], None);
+    assert_eq!(out.code, 0, "list --json: {}", out.stderr);
+    let catalog: SecretsResponse = serde_json::from_str(&out.stdout).unwrap();
+    for (name, kind, field, value) in [
+        ("STREAM_KEY", SecretKind::Single, "notes", "note line 1\nnote line 2 "),
+        ("DEMO_LOGIN", SecretKind::Login, "password", "fixture password"),
+    ] {
+        let entry = catalog.secrets.iter().find(|entry| entry.name == name).unwrap();
+        assert_eq!(entry.kind, kind);
+        assert_eq!(entry.fields, [field]);
+        let item = provider.list().unwrap().into_iter().find(|item| item.name == name).unwrap();
+        assert_eq!(provider.read(&item.key).unwrap(), [(field.into(), value.into())]);
+    }
+    assert!(m.list_leases().is_empty());
+    m.shutdown();
 }
 
 /// `asm get` output → (mode line, hosts line, file paths).

@@ -2671,6 +2671,11 @@ private struct AddApproval: View {
             }
             .padding(12)
             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            if detail.login {
+                Text("Save as a Bitwarden Login.").foregroundStyle(.secondary)
+            } else if let target, target.kind == .bitwarden {
+                Text("Save as a Bitwarden Secure Note.").foregroundStyle(.secondary)
+            }
             if targets.isEmpty {
                 Text("No vault can receive this secret.").foregroundStyle(.secondary)
                 if let suggestion {

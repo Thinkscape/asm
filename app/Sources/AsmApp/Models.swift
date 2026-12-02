@@ -66,6 +66,7 @@ struct AddTargetItem: Identifiable, Equatable, Sendable {
 struct AddDetail: Equatable, Sendable {
     var name: String
     var value: String
+    var login: Bool
     var targets: [AddTargetItem]
     /// The agent's suggested vault name (`asm add --vault`); the manager does not check it.
     var suggestedVault: String?

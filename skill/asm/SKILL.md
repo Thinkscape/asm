@@ -305,7 +305,11 @@ host to keep access.
 printf '%s' "$NEW_VALUE" | asm update --field password NAME
 printf '%s' "$VALUE" | asm add NAME
 printf '%s' "$VALUE" | asm add --vault work --collection Infra NAME
+printf '%s' "$PASSWORD" | asm add --type login NAME
 ```
+
+In Bitwarden, `asm add NAME` creates a Secure Note (`notes` field). Use `--type login`
+to store the stdin value as a Login password; only Bitwarden can receive that type.
 
 Both require approval and read values from stdin. The operator decides where an added
 secret is stored; `--vault` (a vault name from `asm list`) and `--collection` only

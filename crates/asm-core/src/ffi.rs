@@ -1315,6 +1315,8 @@ pub enum RequestDetail {
     Add {
         name: String,
         value: String,
+        /// The agent requested a Bitwarden Login rather than the default secret type.
+        login: bool,
         targets: Vec<AddTarget>,
         /// The agent's suggested vault name (`asm add --vault`), unvalidated.
         suggested_vault: Option<String>,

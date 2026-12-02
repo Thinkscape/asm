@@ -13,7 +13,7 @@ use asm_proto::generators::{
 use asm_proto::names::{canonical_generated_output, generated_output};
 use asm_proto::rules::LoginTarget;
 use asm_proto::wire::{
-    BrowserLoginMode, BrowserLoginRequest, CAPABILITY_ADD_DESTINATION_V1, CAPABILITY_BROWSER_LOGIN_V2,
+    AddItemType, BrowserLoginMode, BrowserLoginRequest, CAPABILITY_ADD_ITEM_TYPE_V1, CAPABILITY_BROWSER_LOGIN_V2,
     CAPABILITY_GCLOUD_ACCESS_V1, CAPABILITY_GITHUB_EXPLICIT_SCOPE_V1, GetResult, LeaseInfo, LeaseMode,
     LeaseStatus, LeasesResponse, LoginScope, MAX_POLL_WAIT_SECS, RequestBody, RequestResult,
     RequestState, RequestStatus, RequestedMode, SecretEntry, SecretsResponse, WriteResult,
@@ -1123,7 +1123,10 @@ fn ambiguity_warning(name: &str, message: &str, leased: Option<&str>) -> String 
     format!("warning: {name} is ambiguous now ({choices}); asm used {target}. Request one of these names to choose.")
 }
 
-pub fn add(wait: Option<u64>, vault: Option<String>, collection: Option<String>, name: String) -> Result<(), CliError> {
+pub fn add(
+    wait: Option<u64>, vault: Option<String>, collection: Option<String>, item_type: AddItemType,
+    name: String,
+) -> Result<(), CliError> {
     check_name(&name)?;
     if name.contains('/') {
         return Err(CliError::invalid("a new secret name must not contain '/'"));
@@ -1136,14 +1139,13 @@ pub fn add(wait: Option<u64>, vault: Option<String>, collection: Option<String>,
         name,
         value,
         agent: crate::hostinfo::agent_label(),
+        item_type,
         vault,
         collection,
     };
     body.canonicalize()?;
-    if matches!(&body, RequestBody::Add { vault: Some(_), .. }) {
-        // An older manager would drop the suggestion silently.
-        crate::bindings::require_capabilities(&s.api, false, false, Some(CAPABILITY_ADD_DESTINATION_V1))?;
-    }
+    // Older managers would silently create a Login for every Bitwarden add.
+    crate::bindings::require_capabilities(&s.api, false, false, Some(CAPABILITY_ADD_ITEM_TYPE_V1))?;
     let (result, _) = submit(&s.api, &body, deadline(wait))?;
     let w = write_result(result)?;
     println!("{}", added_message(&w));
